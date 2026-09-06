@@ -1,0 +1,268 @@
+package com.igniterealtime.openfire.plugin.samessage;
+
+import com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatEgress;
+import com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatIngress;
+import com.igniterealtime.openfire.plugin.samessage.bridge.LoopGuard;
+import com.igniterealtime.openfire.plugin.samessage.bridge.MeshPresenceBridge;
+import com.igniterealtime.openfire.plugin.samessage.bridge.MucInjector;
+import com.igniterealtime.openfire.plugin.samessage.cot.TakFrame;
+import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContactRegistry;
+import com.igniterealtime.openfire.plugin.samessage.net.CotListener;
+import com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport;
+import com.igniterealtime.openfire.plugin.samessage.net.ProtocolNegotiator;
+import org.jivesoftware.openfire.XMPPServer;
+import org.jivesoftware.openfire.muc.MUCEventDispatcher;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Owns the bridge's runtime and wires the pieces together.
+ *
+ * <p>Started and stopped by {@link SAMessagePlugin}. The room bindings and the MUC listener are set
+ * up whether or not the bridge itself is enabled, so the admin console works — and configuration
+ * can be prepared — on a server that is not on the mesh. Only the transport is gated on
+ * {@link SAMessageProperties#ENABLED}.</p>
+ */
+public class SAMessageManager implements CotListener {
+
+    private static final Logger Log = LoggerFactory.getLogger(SAMessageManager.class);
+
+    /**
+     * Logged on every successful start. {@code deploy.sh} greps for this line with a timestamp
+     * newer than the JAR swap to prove the plugin really reloaded — Openfire's PluginMonitor can
+     * extract a new JAR on disk while the old code keeps running, so the on-disk version is not
+     * evidence of anything.
+     */
+    public static final String STARTED_MARKER = "SAMessageBridge started";
+
+    /** How often expired mesh contacts are swept out of the roster. */
+    private static final int SWEEP_INTERVAL_SECONDS = 15;
+
+    private final RoomBindingStore bindings = new RoomBindingStore();
+    private final MeshContactRegistry contacts = new MeshContactRegistry();
+    private final MucInjector injector = new MucInjector();
+
+    private RoomDefaults defaults;
+    private LoopGuard loopGuard;
+    private MulticastTransport transport;
+    private ProtocolNegotiator negotiator;
+    private GeoChatIngress ingress;
+    private GeoChatEgress egress;
+    private MeshPresenceBridge presenceBridge;
+    private MucEventBridge mucListener;
+    private ScheduledExecutorService scheduler;
+
+    private volatile boolean transportRunning;
+    private volatile String lastStartError;
+
+    // ── lifecycle ───────────────────────────────────────────────────────────────
+
+    public void start() {
+        bindings.load();
+        defaults = new RoomDefaults(bindings);
+        loopGuard = new LoopGuard(SAMessageProperties.UID_PREFIX.getValue(),
+            SAMessageProperties.FLOW_TAG.getValue());
+        contacts.setGraceSeconds(SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue());
+
+        negotiator = new ProtocolNegotiator(ourContactUid());
+        negotiator.setProtocolVersion(SAMessageProperties.PROTOCOL_VERSION.getValue());
+        negotiator.setAnnounceIntervalSeconds(SAMessageProperties.TAK_CONTROL_INTERVAL_SECONDS.getValue());
+
+        transport = new MulticastTransport(this);
+        ingress = new GeoChatIngress(bindings, contacts, injector, loopGuard);
+        egress = new GeoChatEgress(bindings, contacts, transport, negotiator, loopGuard,
+            SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue());
+        egress.configure(SAMessageProperties.UID_PREFIX.getValue(),
+            SAMessageProperties.FLOW_TAG.getValue(),
+            SAMessageProperties.REMARKS_SOURCE_PREFIX.getValue(),
+            SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue());
+
+        presenceBridge = new MeshPresenceBridge(bindings, contacts, injector);
+        contacts.addListener(presenceBridge);
+
+        mucListener = new MucEventBridge(bindings, defaults, egress, presenceBridge);
+        MUCEventDispatcher.addListener(mucListener);
+
+        scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "samessage-scheduler");
+            t.setDaemon(true);
+            return t;
+        });
+
+        if (SAMessageProperties.ENABLED.getValue()) {
+            startTransport();
+        } else {
+            Log.info("SAMessage bridge is disabled (plugin.samessage.enabled=false); "
+                + "configuration is available but no multicast groups are joined");
+        }
+
+        Log.info("{} — {} room binding(s), transport {}",
+            STARTED_MARKER, bindings.size(), transportRunning ? "active" : "inactive");
+    }
+
+    public void stop() {
+        if (mucListener != null) MUCEventDispatcher.removeListener(mucListener);
+        stopTransport();
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+            scheduler = null;
+        }
+        contacts.clear();
+        Log.info("SAMessageBridge stopped");
+    }
+
+    /** Joins the multicast groups and starts the periodic tasks. Safe to call when already up. */
+    public synchronized void startTransport() {
+        if (transportRunning) return;
+
+        try {
+            transport.start(
+                SAMessageProperties.INTERFACE.getValue(),
+                new InetSocketAddress(SAMessageProperties.SA_GROUP.getValue(),
+                    SAMessageProperties.SA_PORT.getValue()),
+                new InetSocketAddress(SAMessageProperties.CHAT_GROUP.getValue(),
+                    SAMessageProperties.CHAT_PORT.getValue()),
+                SAMessageProperties.TTL.getValue(),
+                SAMessageProperties.LOOPBACK.getValue());
+            transportRunning = true;
+            lastStartError = null;
+        } catch (IOException e) {
+            // The overwhelmingly likely cause is that Openfire is in a container on a bridge
+            // network with no path to the mesh, so say so rather than leaving a bare stack trace.
+            lastStartError = e.getMessage();
+            Log.error("SAMessage transport could not start: {}. If Openfire runs in Docker, the "
+                + "container needs host networking or a macvlan on the mesh NIC — the default "
+                + "bridge network does not deliver LAN multicast. Interfaces visible here: {}",
+                e.getMessage(), MulticastTransport.available());
+            return;
+        }
+
+        int announceSeconds = SAMessageProperties.TAK_CONTROL_INTERVAL_SECONDS.getValue();
+        scheduler.scheduleWithFixedDelay(this::announce, 2, announceSeconds, TimeUnit.SECONDS);
+        scheduler.scheduleWithFixedDelay(contacts::sweep,
+            SWEEP_INTERVAL_SECONDS, SWEEP_INTERVAL_SECONDS, TimeUnit.SECONDS);
+    }
+
+    public synchronized void stopTransport() {
+        if (transport != null && transport.isRunning()) transport.stop();
+        transportRunning = false;
+    }
+
+    /**
+     * Re-reads configuration and restarts the transport. Called when the admin saves settings, so
+     * a change of interface or multicast group takes effect without a plugin reload.
+     */
+    public synchronized void reconfigure() {
+        contacts.setGraceSeconds(SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue());
+        loopGuard.configure(SAMessageProperties.UID_PREFIX.getValue(),
+            SAMessageProperties.FLOW_TAG.getValue());
+        negotiator.setProtocolVersion(SAMessageProperties.PROTOCOL_VERSION.getValue());
+        negotiator.setAnnounceIntervalSeconds(SAMessageProperties.TAK_CONTROL_INTERVAL_SECONDS.getValue());
+        egress.configure(SAMessageProperties.UID_PREFIX.getValue(),
+            SAMessageProperties.FLOW_TAG.getValue(),
+            SAMessageProperties.REMARKS_SOURCE_PREFIX.getValue(),
+            SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue());
+
+        stopTransport();
+        if (SAMessageProperties.ENABLED.getValue()) startTransport();
+    }
+
+    // ── receive path ────────────────────────────────────────────────────────────
+
+    @Override
+    public void onCot(MulticastTransport.Channel channel, TakFrame.Decoded frame, java.net.InetAddress source) {
+        negotiator.observe(frame);
+
+        var event = frame.event();
+        if (event == null) return;                    // a standalone version announcement
+
+        if (channel == MulticastTransport.Channel.SA) {
+            // Position beacons build the contact roster. Chat arriving on the SA group is not
+            // expected but is handled anyway — some configurations collapse both onto one group.
+            if (event.isSituationalAwareness()) {
+                if (!loopGuard.isOwnTraffic(event)) contacts.observe(event);
+                return;
+            }
+        }
+        if (event.isChat() || event.isChatReceipt()) {
+            ingress.handle(event);
+        }
+    }
+
+    /** Broadcasts our protocol-version announcement on both groups, as the spec requires. */
+    private void announce() {
+        try {
+            byte[] payload = TakFrame.encodeMesh(negotiator.announcement());
+            transport.send(MulticastTransport.Channel.SA, payload);
+            transport.send(MulticastTransport.Channel.CHAT, payload);
+        } catch (Exception e) {
+            Log.warn("could not broadcast the TAK protocol announcement", e);
+        }
+    }
+
+    /**
+     * This bridge's own contact UID, used in version announcements and as the identity peers see
+     * for the gateway itself. Derived from the XMPP domain so it is stable across restarts.
+     */
+    private String ourContactUid() {
+        String domain = XMPPServer.getInstance().getServerInfo().getXMPPDomain();
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(domain.getBytes(StandardCharsets.UTF_8));
+            return SAMessageProperties.UID_PREFIX.getValue() + "."
+                + HexFormat.of().formatHex(digest).substring(0, 12);
+        } catch (Exception e) {
+            return SAMessageProperties.UID_PREFIX.getValue() + ".gateway";
+        }
+    }
+
+    // ── accessors for the admin console ─────────────────────────────────────────
+
+    public boolean isTransportRunning() {
+        return transportRunning;
+    }
+
+    public String lastStartError() {
+        return lastStartError;
+    }
+
+    public RoomBindingStore getBindings() {
+        return bindings;
+    }
+
+    public MeshContactRegistry getContacts() {
+        return contacts;
+    }
+
+    public RoomDefaults getDefaults() {
+        return defaults;
+    }
+
+    public MulticastTransport getTransport() {
+        return transport;
+    }
+
+    public ProtocolNegotiator getNegotiator() {
+        return negotiator;
+    }
+
+    public GeoChatIngress getIngress() {
+        return ingress;
+    }
+
+    public GeoChatEgress getEgress() {
+        return egress;
+    }
+
+    public MeshPresenceBridge getPresenceBridge() {
+        return presenceBridge;
+    }
+}

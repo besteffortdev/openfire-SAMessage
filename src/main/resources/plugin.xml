@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plugin>
+    <class>com.igniterealtime.openfire.plugin.samessage.SAMessagePlugin</class>
+
+    <!--
+        This display name is load-bearing, not cosmetic: on unload Openfire calls
+        SystemProperty.removePropertiesForPlugin(<name>), so SAMessageProperties.PLUGIN must be
+        exactly this string. Register properties under anything else (e.g. the lowercase
+        directory name) and unload removes nothing, so the next hot-reload dies with
+        "A SystemProperty already exists with a key of ..." and the plugin stays down until the
+        container is restarted.
+    -->
+    <name>SAMessage</name>
+    <description>Bridges ATAK/WinTAK GeoChat on a radio mesh into Openfire group chat rooms.</description>
+    <author>besteffortdev</author>
+    <version>0.1.0</version>
+    <date>09/06/2026</date>
+    <minServerVersion>5.0.5</minServerVersion>
+    <licenseType>apache</licenseType>
+
+    <!--
+        Openfire merges this into the core admin-sidebar.xml by matching ids all the way down the
+        tree, so re-declaring the existing Group Chat ids adds to that structure rather than
+        replacing it. That is what puts the per-room page inside the room settings sidebar, next to
+        Room Settings / Occupants / User Permissions, instead of stranding it under a tab of its
+        own.
+
+        The room context travels between those sidebar links via the extraParams meta tag in
+        muc-room-samessage.jsp — which is why the url here carries no query string.
+    -->
+    <adminconsole>
+        <tab id="tab-groupchat">
+            <sidebar id="sidebar-groupchat-administration">
+                <item id="muc-room-summary">
+                    <sidebar id="sidebar-groupchat-options">
+                        <item id="muc-room-samessage"
+                              name="ATAK Bridge"
+                              url="muc-room-samessage.jsp"
+                              description="Bridge this room to an ATAK conversation on the mesh"/>
+                    </sidebar>
+                </item>
+            </sidebar>
+
+            <sidebar id="sidebar-groupchat-settings">
+                <item id="samessage-settings"
+                      name="ATAK Bridge"
+                      url="samessage-settings.jsp"
+                      description="Mesh connection, status and bridged rooms"/>
+                <item id="samessage-defaults"
+                      name="ATAK Bridge Defaults"
+                      url="samessage-defaults.jsp"
+                      description="Bridge rooms automatically when they are created"/>
+            </sidebar>
+        </tab>
+    </adminconsole>
+</plugin>

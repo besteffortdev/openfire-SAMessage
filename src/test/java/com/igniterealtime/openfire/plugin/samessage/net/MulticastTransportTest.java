@@ -1,0 +1,166 @@
+package com.igniterealtime.openfire.plugin.samessage.net;
+
+import com.igniterealtime.openfire.plugin.samessage.cot.CotXml;
+import com.igniterealtime.openfire.plugin.samessage.cot.TakFrame;
+import com.igniterealtime.openfire.plugin.samessage.cot.TakMessage;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.SocketException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+/**
+ * Exercises the real socket path — join, send, receive, decode — over loopback multicast.
+ *
+ * <p>Multicast is not guaranteed to work in every build environment (a container with no
+ * multicast-capable interface is the usual reason), so the socket tests skip rather than fail when
+ * the environment cannot support them. The interface-resolution tests always run.</p>
+ */
+class MulticastTransportTest {
+
+    /**
+     * Administratively-scoped addresses in a range nothing else uses, on high ports, so a test run
+     * cannot be confused with — or disturb — real ATAK traffic on 239.2.3.1 / 224.10.10.1.
+     */
+    private static final InetSocketAddress TEST_SA = new InetSocketAddress("239.255.42.99", 46969);
+    private static final InetSocketAddress TEST_CHAT = new InetSocketAddress("239.255.42.100", 47012);
+
+    private MulticastTransport transport;
+
+    @AfterEach
+    void tearDown() {
+        if (transport != null && transport.isRunning()) transport.stop();
+    }
+
+    @Test
+    @DisplayName("delivers a protobuf frame end to end over the wire")
+    void roundTripsOverLoopback() throws Exception {
+        CountDownLatch received = new CountDownLatch(1);
+        AtomicReference<TakFrame.Decoded> got = new AtomicReference<>();
+        AtomicReference<MulticastTransport.Channel> gotChannel = new AtomicReference<>();
+
+        transport = new MulticastTransport((channel, frame, source) -> {
+            gotChannel.set(channel);
+            got.set(frame);
+            received.countDown();
+        });
+        startOrSkip(transport, true);
+
+        var event = CotXml.parse("""
+            <event version="2.0" uid="ANDROID-TEST" type="a-f-G-U-C" how="h-e"
+                   time="2026-03-15T15:30:00.000Z" start="2026-03-15T15:30:00.000Z"
+                   stale="2026-03-15T15:30:45.000Z">
+              <point lat="12.5" lon="91.5" hae="100" ce="10" le="10"/>
+              <detail><contact callsign="TESTNODE"/><__group name="Cyan" role="Team Member"/></detail>
+            </event>
+            """);
+
+        assertTrue(transport.send(MulticastTransport.Channel.SA,
+            TakFrame.encodeMesh(TakMessage.of(event))));
+        assertTrue(received.await(5, TimeUnit.SECONDS), "no datagram arrived within 5s");
+
+        assertEquals(MulticastTransport.Channel.SA, gotChannel.get());
+        assertEquals(TakFrame.VERSION_PROTOBUF, got.get().version());
+        assertEquals("ANDROID-TEST", got.get().event().uid);
+        assertEquals("TESTNODE", got.get().event().detail.element("contact").attributeValue("callsign"));
+        assertEquals("Cyan", got.get().event().detail.element("__group").attributeValue("name"));
+
+        assertEquals(1, transport.stats(MulticastTransport.Channel.SA).sent());
+        assertTrue(transport.stats(MulticastTransport.Channel.SA).received() >= 1);
+    }
+
+    @Test
+    @DisplayName("keeps the SA and chat groups separate")
+    void keepsChannelsSeparate() throws Exception {
+        CountDownLatch received = new CountDownLatch(1);
+        AtomicReference<MulticastTransport.Channel> gotChannel = new AtomicReference<>();
+
+        transport = new MulticastTransport((channel, frame, source) -> {
+            gotChannel.set(channel);
+            received.countDown();
+        });
+        startOrSkip(transport, true);
+
+        transport.send(MulticastTransport.Channel.CHAT, CotXml.toBytes(CotXml.parse("""
+            <event version="2.0" uid="GeoChat.A.All Chat Rooms.0001" type="b-t-f" how="h-g-i-g-o"
+                   time="2026-04-10T13:41:23.000Z" start="2026-04-10T13:41:23.000Z"
+                   stale="2026-04-11T13:41:23.000Z">
+              <point lat="0" lon="0" hae="9999999" ce="9999999" le="9999999"/>
+              <detail/>
+            </event>
+            """)));
+
+        assertTrue(received.await(5, TimeUnit.SECONDS), "no datagram arrived within 5s");
+        assertEquals(MulticastTransport.Channel.CHAT, gotChannel.get(),
+            "chat traffic must not be reported as SA — contact tracking keys off that distinction");
+    }
+
+    @Test
+    @DisplayName("counts an undecodable datagram instead of killing the receive thread")
+    void survivesGarbage() throws Exception {
+        CountDownLatch received = new CountDownLatch(1);
+        transport = new MulticastTransport((channel, frame, source) -> received.countDown());
+        startOrSkip(transport, true);
+
+        // Unrelated traffic on a shared group is normal, not exceptional.
+        transport.send(MulticastTransport.Channel.SA, new byte[] {0x00, 0x01, 0x02, 0x03});
+        // ...and a valid frame afterwards must still get through.
+        transport.send(MulticastTransport.Channel.SA, TakFrame.encodeMesh(TakMessage.of(
+            new com.igniterealtime.openfire.plugin.samessage.cot.TakControl(1, 1, "PEER"))));
+
+        assertTrue(received.await(5, TimeUnit.SECONDS), "receive thread stopped after bad input");
+        assertTrue(transport.stats(MulticastTransport.Channel.SA).decodeFailures() >= 1);
+    }
+
+    @Test
+    @DisplayName("reports sends made before start rather than throwing")
+    void sendBeforeStartIsRejected() {
+        transport = new MulticastTransport((channel, frame, source) -> { });
+
+        assertEquals(false, transport.send(MulticastTransport.Channel.SA, new byte[] {1, 2, 3}));
+    }
+
+    @Test
+    @DisplayName("fails loudly when the configured interface does not exist")
+    void unknownInterfaceIsAnError() {
+        // Silently falling back to the default NIC would leave the bridge listening on the wrong
+        // network and looking healthy — the exact failure that is hardest to diagnose later.
+        SocketException e = assertThrows(SocketException.class,
+            () -> MulticastTransport.resolveInterface("definitely-not-an-interface"));
+
+        assertTrue(e.getMessage().contains("no network interface matches"), e.getMessage());
+    }
+
+    @Test
+    @DisplayName("treats an empty interface spec as 'let the OS choose'")
+    void emptyInterfaceIsAllowed() throws Exception {
+        org.junit.jupiter.api.Assertions.assertNull(MulticastTransport.resolveInterface(""));
+        org.junit.jupiter.api.Assertions.assertNull(MulticastTransport.resolveInterface(null));
+    }
+
+    @Test
+    @DisplayName("lists multicast-capable interfaces for the admin page")
+    void listsInterfaces() {
+        assertNotNull(MulticastTransport.available());
+    }
+
+    /** Starts the transport, or skips the test when this machine cannot do loopback multicast. */
+    private static void startOrSkip(MulticastTransport transport, boolean loopback) {
+        try {
+            transport.start("", TEST_SA, TEST_CHAT, 1, loopback);
+        } catch (IOException e) {
+            assumeTrue(false, "multicast unavailable in this environment: " + e.getMessage());
+        }
+    }
+}

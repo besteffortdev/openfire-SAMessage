@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<assembly xmlns="http://maven.apache.org/ASSEMBLY/2.1.1"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/ASSEMBLY/2.1.1
+                              http://maven.apache.org/xsd/assembly-2.1.1.xsd">
+    <id>openfire-plugin</id>
+    <formats>
+        <format>jar</format>
+    </formats>
+    <includeBaseDirectory>false</includeBaseDirectory>
+
+    <!-- plugin.xml + readme.html at the archive root.
+         Openfire shows the "readme" (documentation) link on the Plugins admin page
+         when readme.html is present at the plugin root, next to plugin.xml. -->
+    <files>
+        <file>
+            <source>src/main/resources/plugin.xml</source>
+            <outputDirectory>/</outputDirectory>
+        </file>
+        <file>
+            <source>src/main/resources/readme.html</source>
+            <outputDirectory>/</outputDirectory>
+        </file>
+        <!--
+            The web.xml that ships is the MERGED one jetty-ee8-jspc-maven-plugin writes to
+            target/, not the source under src/main/webapp/WEB-INF. Only the merged copy contains
+            the <servlet>/<servlet-mapping> entries for the precompiled pages, and Openfire's
+            PluginServlet serves a JSP purely by looking it up there — ship the source file by
+            mistake and every admin page 404s with no other symptom.
+        -->
+        <file>
+            <source>${project.build.directory}/web.xml</source>
+            <outputDirectory>web/WEB-INF</outputDirectory>
+            <destName>web.xml</destName>
+        </file>
+    </files>
+
+    <!--
+        Static admin-console assets. The .jsp sources themselves are deliberately excluded: they
+        are compiled into the classes jar at build time, so shipping the source would be dead
+        weight that also invites the belief that editing it in place does something.
+    -->
+    <fileSets>
+        <fileSet>
+            <directory>src/main/webapp</directory>
+            <outputDirectory>web</outputDirectory>
+            <excludes>
+                <exclude>**/*.jsp</exclude>
+                <exclude>WEB-INF/web.xml</exclude>
+            </excludes>
+        </fileSet>
+    </fileSets>
+
+    <!--
+        The compiled classes JAR goes into lib/.
+        Openfire's PluginClassLoader adds every lib/*.jar to the plugin's classpath.
+        Provided-scope deps (xmppserver, dom4j, slf4j, servlet-api) are excluded — they are
+        already on the Openfire classloader and must not be duplicated here.
+
+        There is exactly one entry on purpose: this plugin bundles no runtime dependency at all.
+        If that ever changes, do NOT reach for <scope>compile</scope> — Maven's ScopeArtifactFilter
+        treats "compile" as everything on the compile classpath, which sweeps in every provided
+        dep above. Add a second dependencySet with explicit groupId:artifactId includes, and list
+        transitives individually (useTransitiveDependencies only brings them into consideration;
+        each still has to match an include or it is silently dropped).
+    -->
+    <dependencySets>
+        <dependencySet>
+            <outputDirectory>lib</outputDirectory>
+            <useProjectArtifact>true</useProjectArtifact>
+            <useTransitiveDependencies>false</useTransitiveDependencies>
+            <includes>
+                <include>${project.groupId}:${project.artifactId}</include>
+            </includes>
+        </dependencySet>
+    </dependencySets>
+</assembly>

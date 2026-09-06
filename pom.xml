@@ -1,0 +1,195 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0
+                             http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.igniterealtime.openfire.plugin</groupId>
+    <artifactId>samessage</artifactId>
+    <version>0.1.0</version>
+    <packaging>jar</packaging>
+
+    <name>Openfire SA Message Plugin</name>
+    <description>
+        Bridges ATAK/WinTAK GeoChat on a radio mesh (CoT over UDP multicast) into Openfire
+        MUC rooms, so mesh operators and VPN-connected XMPP users can reach each other.
+    </description>
+
+    <properties>
+        <maven.compiler.release>17</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <!--
+            Verify the exact artifact published to the Ignite Realtime Archiva repo:
+            https://igniterealtime.org/archiva/#artifact/org.igniterealtime.openfire/xmppserver
+        -->
+        <openfire.version>5.0.5</openfire.version>
+        <junit.version>5.10.2</junit.version>
+    </properties>
+
+    <repositories>
+        <repository>
+            <id>igniterealtime</id>
+            <name>Ignite Realtime Repository</name>
+            <url>https://igniterealtime.org/archiva/repository/maven/</url>
+        </repository>
+    </repositories>
+
+    <dependencies>
+        <!-- Openfire server — provided at runtime by the container -->
+        <dependency>
+            <groupId>org.igniterealtime.openfire</groupId>
+            <artifactId>xmppserver</artifactId>
+            <version>${openfire.version}</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- dom4j and SLF4J are both bundled by Openfire.
+             dom4j does double duty here: XMPP stanzas AND the CoT XML wire format. -->
+        <dependency>
+            <groupId>org.dom4j</groupId>
+            <artifactId>dom4j</artifactId>
+            <version>2.1.4</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+            <version>2.0.9</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- Servlet API — Openfire's embedded Jetty uses EE8 = javax.servlet (Servlet 4.0).
+             NOT jakarta.servlet: the wrong artifact here fails at runtime with
+             NoClassDefFoundError, not at compile time. -->
+        <dependency>
+            <groupId>org.eclipse.jetty.toolchain</groupId>
+            <artifactId>jetty-servlet-api</artifactId>
+            <version>4.0.9</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!--
+            Nothing else is bundled. In particular there is deliberately NO protobuf-java:
+            Openfire's own POM explicitly EXCLUDES com.google.protobuf:protobuf-java (from the
+            MySQL connector), so it is not on the server classloader and would have to be shipped
+            in lib/. The TAK wire format needs only a handful of flat proto3 messages, so
+            cot/TakProtobuf.java implements just those field types directly — no bundled jar, no
+            protoc binary in the build, and `mvn -o package` keeps working offline.
+        -->
+
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+            </resource>
+        </resources>
+
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.13.0</version>
+                <configuration>
+                    <release>17</release>
+                </configuration>
+            </plugin>
+
+            <!-- 2.12.4 (the version cached by default) predates JUnit 5 and silently runs
+                 zero tests. Pin a JUnit-Platform-aware surefire. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.2.5</version>
+            </plugin>
+
+            <!--
+                Precompiles the admin-console JSPs. Openfire's PluginServlet resolves a JSP request
+                to a servlet class registered in the plugin's web/WEB-INF/web.xml — it never
+                compiles JSPs at runtime — so without this step every admin page 404s.
+
+                EE8, not EE10: Openfire 5 runs Jetty 12's EE8 layer, which keeps the javax.servlet
+                packages. The EE10 variant of this plugin generates jakarta.servlet code that fails
+                to load.
+            -->
+            <plugin>
+                <groupId>org.eclipse.jetty.ee8</groupId>
+                <artifactId>jetty-ee8-jspc-maven-plugin</artifactId>
+                <version>12.0.35</version>
+                <executions>
+                    <execution>
+                        <id>jspc</id>
+                        <phase>process-classes</phase>
+                        <goals><goal>jspc</goal></goals>
+                        <configuration>
+                            <!-- Without this the compile classpath excludes provided-scope
+                                 artifacts, so xmppserver is absent and every page fails with
+                                 "The value for the useBean class attribute
+                                 [org.jivesoftware.util.WebManager] is invalid". Openfire supplies
+                                 all of these at runtime, so provided is the correct scope — the
+                                 JSP compiler just needs to see them. -->
+                            <useProvidedScope>true</useProvidedScope>
+                            <webAppSourceDirectory>${basedir}/src/main/webapp</webAppSourceDirectory>
+                            <webXml>${basedir}/src/main/webapp/WEB-INF/web.xml</webXml>
+                            <insertionMarker>&lt;!-- JSPC servlet mappings start --&gt;</insertionMarker>
+                            <webXmlFragment>${project.build.directory}/webfrag.xml</webXmlFragment>
+                            <generatedClasses>${project.build.outputDirectory}</generatedClasses>
+                            <keepSources>false</keepSources>
+                            <sourceVersion>17</sourceVersion>
+                            <targetVersion>17</targetVersion>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!--
+                Assembly plugin creates the proper Openfire plugin archive:
+                  plugin.xml   at root
+                  lib/<name>.jar  (classes — loaded by PluginClassLoader)
+                  web/         (admin console pages served by Openfire's embedded Jetty)
+
+                Output: target/samessage.jar  (deployed to Openfire's plugins dir)
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-assembly-plugin</artifactId>
+                <version>3.7.1</version>
+                <executions>
+                    <execution>
+                        <id>openfire-plugin-assembly</id>
+                        <phase>package</phase>
+                        <goals><goal>single</goal></goals>
+                        <configuration>
+                            <finalName>samessage</finalName>
+                            <appendAssemblyId>false</appendAssemblyId>
+                            <descriptors>
+                                <descriptor>src/assembly/openfire-plugin.xml</descriptor>
+                            </descriptors>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.4.1</version>
+                <configuration>
+                    <archive>
+                        <manifest>
+                            <addDefaultImplementationEntries>true</addDefaultImplementationEntries>
+                        </manifest>
+                    </archive>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

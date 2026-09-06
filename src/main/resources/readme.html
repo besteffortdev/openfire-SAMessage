@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>SA Message Plugin</title>
+</head>
+<body>
+
+<h1>SA Message — ATAK GeoChat bridge</h1>
+
+<p>
+    Bridges <strong>ATAK / WinTAK GeoChat</strong> traffic on a radio mesh into Openfire group
+    chat rooms, so operators inside the mesh and users connected over the VPN can talk to each
+    other without either side changing how they work.
+</p>
+
+<p>
+    The plugin joins the ATAK multicast groups directly on a network interface of the Openfire
+    host, decodes Cursor-on-Target (CoT) events off the wire, and maps ATAK chatrooms onto MUC
+    rooms in both directions. It speaks both wire formats ATAK uses: plain XML CoT, and TAK
+    Protocol version&nbsp;1 (protobuf), which is what Mesh SA mode sends by default and what you
+    want on a bandwidth-limited radio link.
+</p>
+
+<h2>Defaults</h2>
+<table border="1" cellpadding="4" cellspacing="0">
+    <tr><th>Traffic</th><th>Group</th><th>Port</th></tr>
+    <tr><td>Situational awareness (position reports)</td><td>239.2.3.1</td><td>6969</td></tr>
+    <tr><td>GeoChat</td><td>224.10.10.1</td><td>17012</td></tr>
+</table>
+
+<h2>Requirements</h2>
+<ul>
+    <li>Openfire 5.0.5 or later.</li>
+    <li>The Openfire host must have an interface on the mesh segment and be able to join those
+        multicast groups. If Openfire runs in Docker, the container needs host networking or a
+        macvlan interface — the default bridge network does <em>not</em> deliver LAN multicast
+        into a container.</li>
+</ul>
+
+<p>
+    The bridge ships <strong>disabled</strong>. Enable it per server, then bind individual rooms
+    to an ATAK chatroom or team from the room's <em>ATAK Bridge</em> settings page.
+</p>
+
+</body>
+</html>

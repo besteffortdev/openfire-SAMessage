@@ -1,0 +1,7 @@
+target/
+.ssh_pass
+*.iml
+.idea/
+.classpath
+.project
+.settings/

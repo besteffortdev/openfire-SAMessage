@@ -1,0 +1,398 @@
+<%--
+    Server-wide bridge settings and live status.
+--%>
+<%@ page contentType="text/html;charset=UTF-8" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.RoomBinding" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageManager" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessagePlugin" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageProperties" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatEgress" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatIngress" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport" %>
+<%@ page import="org.jivesoftware.util.ParamUtils" %>
+<%@ page import="org.jivesoftware.util.StringUtils" %>
+<%@ page import="java.net.URLEncoder" %>
+<%@ page import="java.nio.charset.StandardCharsets" %>
+<%@ page import="java.util.Map" %>
+<jsp:useBean id="webManager" class="org.jivesoftware.util.WebManager"/>
+<% webManager.init(request, response, session, application, out); %>
+<%
+    SAMessagePlugin plugin = SAMessagePlugin.getInstance();
+    SAMessageManager manager = plugin == null ? null : plugin.getManager();
+
+    boolean save = ParamUtils.getBooleanParameter(request, "save");
+    String csrf = (String) request.getAttribute("csrf");
+    String errorMessage = null;
+    String successMessage = null;
+
+    if (save && (csrf == null || !csrf.equals(ParamUtils.getParameter(request, "csrf")))) {
+        errorMessage = "Your session has expired. Please try again.";
+        save = false;
+    }
+
+    if (save && manager != null) {
+        try {
+            SAMessageProperties.ENABLED.setValue(ParamUtils.getBooleanParameter(request, "enabled"));
+            SAMessageProperties.INTERFACE.setValue(
+                ParamUtils.getStringParameter(request, "iface", "").strip());
+            SAMessageProperties.SA_GROUP.setValue(
+                ParamUtils.getStringParameter(request, "saGroup", "239.2.3.1").strip());
+            SAMessageProperties.SA_PORT.setValue(ParamUtils.getIntParameter(request, "saPort", 6969));
+            SAMessageProperties.CHAT_GROUP.setValue(
+                ParamUtils.getStringParameter(request, "chatGroup", "224.10.10.1").strip());
+            SAMessageProperties.CHAT_PORT.setValue(ParamUtils.getIntParameter(request, "chatPort", 17012));
+            SAMessageProperties.TTL.setValue(ParamUtils.getIntParameter(request, "ttl", 1));
+            SAMessageProperties.LOOPBACK.setValue(ParamUtils.getBooleanParameter(request, "loopback"));
+            SAMessageProperties.PROTOCOL_VERSION.setValue(
+                ParamUtils.getStringParameter(request, "protocol", "auto"));
+            SAMessageProperties.EGRESS_MAX_PER_MINUTE.setValue(
+                ParamUtils.getIntParameter(request, "egressRate", 60));
+            SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.setValue(
+                ParamUtils.getIntParameter(request, "grace", 60));
+
+            // Rejoins the groups with the new settings, so an interface or address change takes
+            // effect without reloading the plugin.
+            manager.reconfigure();
+
+            successMessage = manager.isTransportRunning()
+                ? "Settings saved. The bridge is listening on the mesh."
+                : SAMessageProperties.ENABLED.getValue()
+                    ? "Settings saved, but the bridge could not start: " + manager.lastStartError()
+                    : "Settings saved. The bridge is switched off.";
+        } catch (Exception e) {
+            errorMessage = "Could not apply settings: " + StringUtils.escapeHTMLTags(e.getMessage());
+        }
+    }
+%>
+<html>
+<head>
+    <title>ATAK Bridge Settings</title>
+    <meta name="pageID" content="samessage-settings"/>
+</head>
+<body>
+
+<% if (errorMessage != null) { %>
+<div class="jive-error">
+    <table cellpadding="0" cellspacing="0" border="0">
+        <tr><td class="jive-icon-label"><%= errorMessage %></td></tr>
+    </table>
+</div><br>
+<% } %>
+<% if (successMessage != null) { %>
+<div class="jive-success">
+    <table cellpadding="0" cellspacing="0" border="0">
+        <tr><td class="jive-icon-label"><%= StringUtils.escapeHTMLTags(successMessage) %></td></tr>
+    </table>
+</div><br>
+<% } %>
+
+<% if (manager == null) { %>
+<p>The SA Message plugin is not running.</p>
+<% } else { %>
+
+<p>
+    Bridges ATAK/WinTAK GeoChat on a radio mesh into group chat rooms. The bridge joins the ATAK
+    multicast groups on one of this server's network interfaces; rooms are then bound to individual
+    ATAK conversations from each room's <b>ATAK Bridge</b> page.
+</p>
+
+<%-- ── status ────────────────────────────────────────────────────────────── --%>
+<div class="jive-contentBoxHeader">Status</div>
+<div class="jive-contentBox">
+    <table cellpadding="3" cellspacing="0" border="0" width="100%">
+        <tr>
+            <td width="20%" nowrap><b>Bridge</b></td>
+            <td>
+                <% if (manager.isTransportRunning()) { %>
+                    Listening on the mesh
+                <% } else if (!SAMessageProperties.ENABLED.getValue()) { %>
+                    Switched off
+                <% } else { %>
+                    <span style="color:#a00">Failed to start<%= manager.lastStartError() == null ? ""
+                        : ": " + StringUtils.escapeHTMLTags(manager.lastStartError()) %></span>
+                <% } %>
+            </td>
+        </tr>
+        <tr>
+            <td nowrap><b>Bridged rooms</b></td>
+            <td><%= manager.getBindings().size() %> configured, <%= manager.getBindings().activeChatrooms().size() %> conversation(s) followed</td>
+        </tr>
+        <tr>
+            <td nowrap><b>Mesh contacts</b></td>
+            <td><%= manager.getContacts().size() %></td>
+        </tr>
+        <tr>
+            <td nowrap><b>Transmitting as</b></td>
+            <td>
+                TAK protocol version <%= manager.getNegotiator().negotiatedVersion() %>
+                <span class="jive-description">
+                    (<%= manager.getNegotiator().peerCount() %> peer(s) heard from; one legacy
+                    XML-only client on the segment forces every sender down to version 0)
+                </span>
+            </td>
+        </tr>
+        <% if (!manager.isTransportRunning()) { %>
+        <tr>
+            <td nowrap><b>Interfaces here</b></td>
+            <td>
+                <span class="jive-description">
+                    <%= StringUtils.escapeHTMLTags(String.join(" · ", MulticastTransport.available())) %>
+                </span>
+            </td>
+        </tr>
+        <% } %>
+    </table>
+
+    <% if (manager.isTransportRunning()) {
+        MulticastTransport.Stats sa = manager.getTransport().stats(MulticastTransport.Channel.SA);
+        MulticastTransport.Stats chat = manager.getTransport().stats(MulticastTransport.Channel.CHAT);
+        // Not named 'in'/'out': 'out' is the JSP implicit JspWriter, and shadowing it
+        // is a compile error rather than a warning.
+        GeoChatIngress.Stats ingressStats = manager.getIngress().stats();
+        GeoChatEgress.Stats egressStats = manager.getEgress().stats();
+    %>
+    <br>
+    <table class="jive-table" cellpadding="3" cellspacing="0" border="0" width="100%">
+        <thead>
+        <tr>
+            <th nowrap>Channel</th><th nowrap>Group</th><th nowrap>Received</th>
+            <th nowrap>Undecodable</th><th nowrap>Sent</th><th nowrap>Send errors</th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr>
+            <td>Situational awareness</td>
+            <td><%= StringUtils.escapeHTMLTags(String.valueOf(sa.group())) %></td>
+            <td><%= sa.received() %></td><td><%= sa.decodeFailures() %></td>
+            <td><%= sa.sent() %></td><td><%= sa.sendFailures() %></td>
+        </tr>
+        <tr>
+            <td>GeoChat</td>
+            <td><%= StringUtils.escapeHTMLTags(String.valueOf(chat.group())) %></td>
+            <td><%= chat.received() %></td><td><%= chat.decodeFailures() %></td>
+            <td><%= chat.sent() %></td><td><%= chat.sendFailures() %></td>
+        </tr>
+        </tbody>
+    </table>
+    <br>
+    <table class="jive-table" cellpadding="3" cellspacing="0" border="0" width="100%">
+        <thead>
+        <tr><th nowrap>Direction</th><th nowrap>Delivered</th><th nowrap>Dropped</th></tr>
+        </thead>
+        <tbody>
+        <tr>
+            <td>Mesh &rarr; rooms</td>
+            <td><%= ingressStats.delivered() %></td>
+            <td>
+                <%= ingressStats.droppedOwn() %> own echo,
+                <%= ingressStats.droppedDuplicate() %> retransmit,
+                <%= ingressStats.droppedUnbound() %> no room bound
+            </td>
+        </tr>
+        <tr>
+            <td>Rooms &rarr; mesh</td>
+            <td><%= egressStats.sent() %></td>
+            <td>
+                <%= egressStats.droppedRateLimited() %> rate limited (<%= egressStats.ratePerMinute() %>/min),
+                <%= egressStats.droppedTransport() %> transmit failed
+            </td>
+        </tr>
+        </tbody>
+    </table>
+    <% } %>
+</div>
+
+<%-- ── mesh contacts ─────────────────────────────────────────────────────── --%>
+<% if (manager.getContacts().size() > 0) { %>
+<br>
+<div class="jive-contentBoxHeader">Contacts on the mesh</div>
+<div class="jive-contentBox">
+    <table class="jive-table" cellpadding="3" cellspacing="0" border="0" width="100%">
+        <thead>
+        <tr><th nowrap>Callsign</th><th nowrap>Team</th><th nowrap>Role</th><th nowrap>UID</th><th nowrap>Position</th></tr>
+        </thead>
+        <tbody>
+        <% for (MeshContact contact : manager.getContacts().all()) { %>
+        <tr>
+            <td><%= StringUtils.escapeHTMLTags(contact.displayName()) %></td>
+            <td><%= contact.team == null ? "&mdash;" : StringUtils.escapeHTMLTags(contact.team) %></td>
+            <td><%= contact.role == null ? "&mdash;" : StringUtils.escapeHTMLTags(contact.role) %></td>
+            <td><span class="jive-description"><%= StringUtils.escapeHTMLTags(contact.uid) %></span></td>
+            <td><span class="jive-description"><%= String.format("%.5f, %.5f", contact.lat, contact.lon) %></span></td>
+        </tr>
+        <% } %>
+        </tbody>
+    </table>
+</div>
+<% } %>
+
+<%-- ── bound rooms ───────────────────────────────────────────────────────── --%>
+<% if (manager.getBindings().size() > 0) { %>
+<br>
+<div class="jive-contentBoxHeader">Bridged rooms</div>
+<div class="jive-contentBox">
+    <table class="jive-table" cellpadding="3" cellspacing="0" border="0" width="100%">
+        <thead>
+        <tr><th nowrap>Room</th><th nowrap>ATAK conversation</th><th nowrap>Flow</th><th nowrap>Active</th></tr>
+        </thead>
+        <tbody>
+        <% for (RoomBinding binding : manager.getBindings().all()) {
+            String href = "muc-room-samessage.jsp?roomJID="
+                + URLEncoder.encode(binding.roomJid, StandardCharsets.UTF_8);
+        %>
+        <tr>
+            <td><a href="<%= href %>"><%= StringUtils.escapeHTMLTags(binding.roomJid) %></a></td>
+            <td><%= StringUtils.escapeHTMLTags(binding.chatroom) %></td>
+            <td><%= binding.direction %></td>
+            <td><%= binding.enabled ? "Yes" : "No" %></td>
+        </tr>
+        <% } %>
+        </tbody>
+    </table>
+</div>
+<% } %>
+
+<%-- ── settings ──────────────────────────────────────────────────────────── --%>
+<br>
+<form action="samessage-settings.jsp" method="post">
+    <input type="hidden" name="csrf" value="<%= csrf == null ? "" : csrf %>">
+    <input type="hidden" name="save" value="true">
+
+    <div class="jive-contentBoxHeader">Mesh connection</div>
+    <div class="jive-contentBox">
+        <table cellpadding="3" cellspacing="0" border="0" width="100%">
+            <tr>
+                <td width="1%" nowrap>
+                    <input type="checkbox" name="enabled" id="enabled"
+                           <%= SAMessageProperties.ENABLED.getValue() ? "checked" : "" %>>
+                </td>
+                <td>
+                    <label for="enabled"><b>Run the bridge on this server</b></label><br>
+                    <span class="jive-description">
+                        Leave this off on servers that are not connected to the mesh. The plugin can
+                        be deployed everywhere; only the mesh-connected server should join the groups.
+                    </span>
+                </td>
+            </tr>
+            <tr><td colspan="2">&nbsp;</td></tr>
+            <tr>
+                <td nowrap><label for="iface">Network interface:</label></td>
+                <td>
+                    <input type="text" name="iface" id="iface" size="30"
+                           value="<%= StringUtils.escapeForXML(SAMessageProperties.INTERFACE.getValue()) %>">
+                    <br>
+                    <span class="jive-description">
+                        Interface name or an address on it. Leave empty to let the operating system
+                        choose, which on a multi-homed host is usually the wrong one.
+                        Available here: <%= StringUtils.escapeHTMLTags(String.join(" · ", MulticastTransport.available())) %>
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td nowrap><label for="saGroup">Situational awareness:</label></td>
+                <td>
+                    <input type="text" name="saGroup" id="saGroup" size="18"
+                           value="<%= StringUtils.escapeForXML(SAMessageProperties.SA_GROUP.getValue()) %>">
+                    port
+                    <input type="text" name="saPort" size="6" value="<%= SAMessageProperties.SA_PORT.getValue() %>">
+                    <span class="jive-description">&nbsp;ATAK default: 239.2.3.1 : 6969</span>
+                </td>
+            </tr>
+            <tr>
+                <td nowrap><label for="chatGroup">GeoChat:</label></td>
+                <td>
+                    <input type="text" name="chatGroup" id="chatGroup" size="18"
+                           value="<%= StringUtils.escapeForXML(SAMessageProperties.CHAT_GROUP.getValue()) %>">
+                    port
+                    <input type="text" name="chatPort" size="6" value="<%= SAMessageProperties.CHAT_PORT.getValue() %>">
+                    <span class="jive-description">&nbsp;ATAK default: 224.10.10.1 : 17012</span>
+                </td>
+            </tr>
+            <tr>
+                <td nowrap><label for="ttl">Multicast TTL:</label></td>
+                <td>
+                    <input type="text" name="ttl" id="ttl" size="6" value="<%= SAMessageProperties.TTL.getValue() %>">
+                    <span class="jive-description">
+                        &nbsp;1 keeps traffic on the local segment, which is what ATAK uses.
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td width="1%" nowrap>
+                    <input type="checkbox" name="loopback" id="loopback"
+                           <%= SAMessageProperties.LOOPBACK.getValue() ? "checked" : "" %>>
+                </td>
+                <td>
+                    <label for="loopback">Receive our own transmissions back</label><br>
+                    <span class="jive-description">
+                        Only needed if another TAK application runs on this same host.
+                    </span>
+                </td>
+            </tr>
+        </table>
+    </div>
+
+    <br>
+    <div class="jive-contentBoxHeader">Behaviour</div>
+    <div class="jive-contentBox">
+        <table cellpadding="3" cellspacing="0" border="0" width="100%">
+            <tr>
+                <td width="20%" nowrap><label for="protocol">Wire format:</label></td>
+                <td>
+                    <%
+                        String protocol = SAMessageProperties.PROTOCOL_VERSION.getValue();
+                    %>
+                    <select name="protocol" id="protocol">
+                        <option value="auto" <%= "auto".equalsIgnoreCase(protocol) ? "selected" : "" %>>
+                            Negotiate automatically
+                        </option>
+                        <option value="1" <%= "1".equals(protocol) ? "selected" : "" %>>
+                            Always protobuf (TAK protocol v1)
+                        </option>
+                        <option value="0" <%= "0".equals(protocol) ? "selected" : "" %>>
+                            Always XML (TAK protocol v0)
+                        </option>
+                    </select>
+                    <br>
+                    <span class="jive-description">
+                        Protobuf is roughly a third the size of XML, which matters on a radio link.
+                        Automatic negotiation drops to XML if any peer needs it.
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td nowrap><label for="egressRate">Outbound limit:</label></td>
+                <td>
+                    <input type="text" name="egressRate" id="egressRate" size="6"
+                           value="<%= SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue() %>">
+                    messages per minute, server-wide<br>
+                    <span class="jive-description">
+                        Excess messages are dropped rather than queued: a chat message delivered
+                        minutes late is worse than not delivered at all.
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td nowrap><label for="grace">Contact grace period:</label></td>
+                <td>
+                    <input type="text" name="grace" id="grace" size="6"
+                           value="<%= SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue() %>">
+                    seconds<br>
+                    <span class="jive-description">
+                        Added to each beacon's own expiry before a contact is treated as gone, so a
+                        single lost packet does not make someone flicker out of the room.
+                    </span>
+                </td>
+            </tr>
+        </table>
+    </div>
+
+    <br>
+    <input type="submit" value="Save settings">
+</form>
+
+<% } %>
+
+</body>
+</html>
