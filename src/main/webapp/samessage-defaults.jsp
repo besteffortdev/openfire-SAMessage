@@ -19,14 +19,12 @@
     SAMessageManager manager = plugin == null ? null : plugin.getManager();
 
     boolean save = ParamUtils.getBooleanParameter(request, "save");
+
+    // Render-only — PluginServlet already validated the submitted token and rotated this one.
+    // See the comment in samessage-settings.jsp; testing it here rejects every save.
     String csrf = (String) request.getAttribute("csrf");
     String errorMessage = null;
     String successMessage = null;
-
-    if (save && (csrf == null || !csrf.equals(ParamUtils.getParameter(request, "csrf")))) {
-        errorMessage = "Your session has expired. Please try again.";
-        save = false;
-    }
 
     RoomDefaults defaults = manager == null ? null : manager.getDefaults();
 

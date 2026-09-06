@@ -22,14 +22,16 @@
     SAMessageManager manager = plugin == null ? null : plugin.getManager();
 
     boolean save = ParamUtils.getBooleanParameter(request, "save");
+
+    // Do NOT re-validate the CSRF token here. PluginServlet has already compared the submitted
+    // parameter against the copy in the HTTP session and redirected away if it did not match; it
+    // then calls setCSRF(), which mints a BRAND NEW token and puts that in this request attribute
+    // for the form below. So this value is never the one the browser just submitted, and comparing
+    // the two rejected every single save with a bogus "session has expired". The token is
+    // write-only to this page: render it into the form, never test it.
     String csrf = (String) request.getAttribute("csrf");
     String errorMessage = null;
     String successMessage = null;
-
-    if (save && (csrf == null || !csrf.equals(ParamUtils.getParameter(request, "csrf")))) {
-        errorMessage = "Your session has expired. Please try again.";
-        save = false;
-    }
 
     if (save && manager != null) {
         try {

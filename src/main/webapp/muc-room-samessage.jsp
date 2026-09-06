@@ -31,8 +31,10 @@
     String errorMessage = null;
     String successMessage = null;
 
-    // CSRF: PluginServlet puts a per-request token in a request attribute and validates it on
-    // every non-GET. A form without the hidden field below is silently rejected.
+    // CSRF: PluginServlet validates the submitted token against the HTTP session on every non-GET
+    // (enabled by <csrfProtectionEnabled> in plugin.xml) and redirects away on a mismatch, so a
+    // form without the hidden field below never reaches this page. The value here is a FRESH token
+    // minted after that check — render it, never compare it. See samessage-settings.jsp.
     String csrf = (String) request.getAttribute("csrf");
 
     JID roomJID = null;
@@ -50,12 +52,6 @@
 
     RoomBinding binding = null;
     if (manager != null && roomJid != null) {
-        if ((save || unbind) && (csrf == null || !csrf.equals(ParamUtils.getParameter(request, "csrf")))) {
-            errorMessage = "Your session has expired. Please try again.";
-            save = false;
-            unbind = false;
-        }
-
         if (unbind) {
             manager.getPresenceBridge().withdrawAllFrom(roomJid);
             manager.getBindings().remove(roomJid);

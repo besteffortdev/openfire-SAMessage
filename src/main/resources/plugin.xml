@@ -19,6 +19,19 @@
     <licenseType>apache</licenseType>
 
     <!--
+        Required, and it must be spelled out: PluginServlet reads this with
+        Boolean.parseBoolean(getElementValue("/plugin/csrfProtectionEnabled")), and
+        Boolean.parseBoolean(null) is FALSE. Omitting the element therefore silently leaves every
+        admin page in this plugin with NO CSRF protection at all — it fails open, not closed.
+
+        With it set, PluginServlet compares the submitted "csrf" parameter against the token it
+        holds in the HTTP session before it dispatches to the JSP, and redirects with
+        "global.csrf.failed" if they differ. That check is the real one; the JSPs must not repeat
+        it (see the comment in samessage-settings.jsp).
+    -->
+    <csrfProtectionEnabled>true</csrfProtectionEnabled>
+
+    <!--
         Openfire merges this into the core admin-sidebar.xml by matching ids all the way down the
         tree, so re-declaring the existing Group Chat ids adds to that structure rather than
         replacing it. That is what puts the per-room page inside the room settings sidebar, next to
