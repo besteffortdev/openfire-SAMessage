@@ -13,8 +13,13 @@
          Openfire shows the "readme" (documentation) link on the Plugins admin page
          when readme.html is present at the plugin root, next to plugin.xml. -->
     <files>
+        <!--
+            The FILTERED plugin.xml from target/classes, not the one in src/main/resources: only
+            this copy has ${project.version} resolved to a real version number. Ship the source and
+            Openfire's Plugins page displays the literal "${project.version}".
+        -->
         <file>
-            <source>src/main/resources/plugin.xml</source>
+            <source>${project.build.outputDirectory}/plugin.xml</source>
             <outputDirectory>/</outputDirectory>
         </file>
         <file>
