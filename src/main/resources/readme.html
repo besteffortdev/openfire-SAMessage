@@ -43,5 +43,61 @@
     to an ATAK chatroom or team from the room's <em>ATAK Bridge</em> settings page.
 </p>
 
+<h2>Configuring from a file</h2>
+
+<p>
+    Everything the admin console offers can also be declared in a <code>&lt;samessage&gt;</code>
+    block in Openfire's own <code>conf/openfire.xml</code>, so a server can be deployed already
+    configured. The block is read when the plugin starts, and again whenever <em>Read the
+    configuration file</em> is pressed on the <em>ATAK Bridge</em> settings page.
+</p>
+
+<pre>
+&lt;jive&gt;
+  &lt;samessage enabled="true"&gt;
+    &lt;mesh interface="eth1" ttl="8" loopback="false" subdomain="mesh"&gt;
+      &lt;sa group="239.2.3.1" port="6969"/&gt;
+      &lt;geochat group="224.10.10.1" port="17012"/&gt;
+    &lt;/mesh&gt;
+    &lt;behaviour protocol="auto" egressPerMinute="60" contactGraceSeconds="60"
+               announceSeconds="60" uidPrefix="OPENFIRE" flowTag="Openfire-SAMessage"
+               remarksSource="BAO.F.ATAK"/&gt;
+    &lt;defaults direction="BOTH" occupants="true"&gt;
+      &lt;rule pattern="cyan-*" chatroom="Cyan"/&gt;
+      &lt;rule pattern="mesh-*" chatroom="All Chat Rooms"/&gt;
+    &lt;/defaults&gt;
+    &lt;rooms&gt;
+      &lt;room jid="ops@conference.example.org" chatroom="All Chat Rooms"
+            enabled="true" direction="BOTH" occupants="true" egressPerMinute="0"/&gt;
+    &lt;/rooms&gt;
+  &lt;/samessage&gt;
+&lt;/jive&gt;
+</pre>
+
+<p>
+    The file is only ever read, never written. What it declares is applied to the ordinary
+    settings, so it shows up in the admin console and can be changed there afterwards &mdash; until
+    the file is read again. Every element and attribute is optional: anything the file does not
+    mention keeps the value it already had, and configuration that exists on the server but not in
+    the file is never removed. So a partial block is a partial override, not a reset.
+</p>
+
+<p>
+    Two things behave slightly differently, both on purpose. A <code>&lt;defaults&gt;</code> element
+    containing any <code>&lt;rule&gt;</code> <em>replaces</em> the whole rule list, because first
+    match wins and merging two ordered lists has no sensible meaning; a
+    <code>&lt;defaults&gt;</code> with no rules leaves them alone. And a <code>&lt;room&gt;</code>
+    the server has not seen before comes up enabled unless it says
+    <code>enabled="false"</code>. A room named here need not exist yet &mdash; the binding waits
+    for it.
+</p>
+
+<p>
+    Anything the plugin could not use &mdash; a misspelled boolean, a room JID that is not one, a
+    number outside its allowed range &mdash; is skipped, listed on the settings page under
+    <em>Not applied</em>, and written to <code>openfire.log</code>. It never stops the rest of the
+    block from being applied.
+</p>
+
 </body>
 </html>

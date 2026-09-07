@@ -50,6 +50,7 @@ public class SAMessageManager implements CotListener {
     private final RoomBindingStore bindings = new RoomBindingStore();
     private final MeshContactRegistry contacts = new MeshContactRegistry();
     private final MucInjector injector = new MucInjector();
+    private final SAMessageFileConfig fileConfig = new SAMessageFileConfig();
 
     private RoomDefaults defaults;
     private LoopGuard loopGuard;
@@ -69,6 +70,14 @@ public class SAMessageManager implements CotListener {
     public void start() {
         bindings.load();
         defaults = new RoomDefaults(bindings);
+
+        // Declarative configuration from openfire.xml (a <samessage> block, if there is one),
+        // applied through the same methods the admin console uses. It runs here, before the first
+        // property is read below, so a server can be configured entirely from a file it was
+        // deployed with — after this point nothing distinguishes a file-declared setting from one
+        // typed into the console. A no-op when the block is absent.
+        fileConfig.ingest(this);
+
         loopGuard = new LoopGuard(SAMessageProperties.UID_PREFIX.getValue(),
             SAMessageProperties.FLOW_TAG.getValue());
         contacts.setGraceSeconds(SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue());
@@ -196,6 +205,24 @@ public class SAMessageManager implements CotListener {
         presenceBridge.syncAll();
     }
 
+    /**
+     * Re-reads {@code conf/openfire.xml} and applies what changed — the admin console's "Read the
+     * configuration file" button. Safe to call at any time.
+     *
+     * <p>Only what actually changed is acted on. Re-joining the multicast groups drops whatever is
+     * in flight on the radio side, and a reload that found the file already agreed with the server
+     * has no business doing that.</p>
+     */
+    public synchronized SAMessageFileConfig.IngestResult reloadConfigFile() {
+        SAMessageFileConfig.IngestResult result = fileConfig.ingest(this);
+        if (result.settingsUpdated() > 0) {
+            reconfigure();
+        } else if (result.roomsAdded() + result.roomsUpdated() > 0) {
+            presenceBridge.syncAll();
+        }
+        return result;
+    }
+
     // ── receive path ────────────────────────────────────────────────────────────
 
     @Override
@@ -264,6 +291,10 @@ public class SAMessageManager implements CotListener {
 
     public RoomDefaults getDefaults() {
         return defaults;
+    }
+
+    public SAMessageFileConfig getFileConfig() {
+        return fileConfig;
     }
 
     public MulticastTransport getTransport() {

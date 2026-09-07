@@ -3,6 +3,7 @@
 --%>
 <%@ page contentType="text/html;charset=UTF-8" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.RoomBinding" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageFileConfig" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageManager" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessagePlugin" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageProperties" %>
@@ -10,10 +11,12 @@
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatIngress" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport" %>
+<%@ page import="org.jivesoftware.util.JiveGlobals" %>
 <%@ page import="org.jivesoftware.util.ParamUtils" %>
 <%@ page import="org.jivesoftware.util.StringUtils" %>
 <%@ page import="java.net.URLEncoder" %>
 <%@ page import="java.nio.charset.StandardCharsets" %>
+<%@ page import="java.util.Date" %>
 <%@ page import="java.util.Map" %>
 <jsp:useBean id="webManager" class="org.jivesoftware.util.WebManager"/>
 <% webManager.init(request, response, session, application, out); %>
@@ -22,6 +25,7 @@
     SAMessageManager manager = plugin == null ? null : plugin.getManager();
 
     boolean save = ParamUtils.getBooleanParameter(request, "save");
+    boolean reload = ParamUtils.getBooleanParameter(request, "reload");
 
     // Do NOT re-validate the CSRF token here. PluginServlet has already compared the submitted
     // parameter against the copy in the HTTP session and redirected away if it did not match; it
@@ -68,6 +72,25 @@
                     : "Settings saved. The bridge is switched off.";
         } catch (Exception e) {
             errorMessage = "Could not apply settings: " + StringUtils.escapeHTMLTags(e.getMessage());
+        }
+    } else if (reload && manager != null) {
+        try {
+            SAMessageFileConfig.IngestResult r = manager.reloadConfigFile();
+            if (!r.blockPresent()) {
+                successMessage = "There is no <samessage> block in "
+                    + manager.getFileConfig().configFile() + ", so nothing was applied.";
+            } else if (r.changes() == 0) {
+                successMessage = "The configuration file was read. It already agrees with this "
+                    + "server, so nothing changed.";
+            } else {
+                successMessage = "Applied from the configuration file: " + r.settingsUpdated()
+                    + " setting(s), " + r.roomsAdded() + " room(s) added, " + r.roomsUpdated()
+                    + " room(s) updated" + (r.rulesUpdated() > 0 ? ", creation rules replaced" : "")
+                    + ".";
+            }
+        } catch (Exception e) {
+            errorMessage = "Could not read the configuration file: "
+                + StringUtils.escapeHTMLTags(e.getMessage());
         }
     }
 %>
@@ -207,6 +230,68 @@
         </tbody>
     </table>
     <% } %>
+</div>
+
+<%-- ── openfire.xml <samessage> block ────────────────────────────────────── --%>
+<%
+    SAMessageFileConfig fileConfig = manager.getFileConfig();
+    SAMessageFileConfig.IngestResult ingest = fileConfig.lastResult();
+    Long readAt = fileConfig.lastLoadedAtMillis();
+%>
+<br>
+<div class="jive-contentBoxHeader">Configuration file</div>
+<div class="jive-contentBox">
+    <p>
+        Everything on this page can also be declared in a <tt>&lt;samessage&gt;</tt> block in
+        <tt><%= StringUtils.escapeHTMLTags(fileConfig.configFile().toString()) %></tt>, which is how
+        a server can arrive already configured instead of being clicked through by hand. The file is
+        read when the plugin starts and whenever you press the button below; what it declares is
+        written into the ordinary settings, so it can be edited here afterwards &mdash; until the
+        next read, which applies the file again.
+    </p>
+    <table cellpadding="3" cellspacing="0" border="0" width="100%">
+        <tr>
+            <td width="20%" nowrap><b>Last read</b></td>
+            <td>
+                <%= readAt == null ? "Never" : StringUtils.escapeHTMLTags(JiveGlobals.formatDateTime(new Date(readAt))) %>
+                <% if (readAt != null && !ingest.blockPresent()) { %>
+                    <span class="jive-description">&nbsp;&mdash; no <tt>&lt;samessage&gt;</tt> block found</span>
+                <% } %>
+            </td>
+        </tr>
+        <% if (ingest.blockPresent()) { %>
+        <tr>
+            <td nowrap><b>Applied</b></td>
+            <td>
+                <%= ingest.settingsUpdated() %> setting(s),
+                <%= ingest.roomsAdded() %> room(s) added,
+                <%= ingest.roomsUpdated() %> room(s) updated<%= ingest.rulesUpdated() > 0
+                    ? ", creation rules replaced" : "" %>
+                <% if (ingest.changes() == 0) { %>
+                    <span class="jive-description">&nbsp;&mdash; the file already agreed with this server</span>
+                <% } %>
+            </td>
+        </tr>
+        <% } %>
+        <% if (!ingest.warnings().isEmpty()) { %>
+        <tr>
+            <td nowrap valign="top"><b>Not applied</b></td>
+            <td>
+                <ul style="margin:0; padding-left:1.2em">
+                    <% for (String warning : ingest.warnings()) { %>
+                    <li><span style="color:#a00"><%= StringUtils.escapeHTMLTags(warning) %></span></li>
+                    <% } %>
+                </ul>
+            </td>
+        </tr>
+        <% } %>
+    </table>
+    <br>
+    <form action="samessage-settings.jsp" method="post">
+        <input type="hidden" name="csrf" value="<%= csrf == null ? "" : csrf %>">
+        <input type="hidden" name="reload" value="true">
+        <input type="submit" value="Read the configuration file">
+    </form>
 </div>
 
 <%-- ── mesh contacts ─────────────────────────────────────────────────────── --%>
