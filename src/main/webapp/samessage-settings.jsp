@@ -60,6 +60,20 @@
                 ParamUtils.getIntParameter(request, "egressRate", 60));
             SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.setValue(
                 ParamUtils.getIntParameter(request, "grace", 60));
+            SAMessageProperties.ROSTER_SHARING.setValue(
+                ParamUtils.getBooleanParameter(request, "rosterSharing"));
+            SAMessageProperties.ROSTER_GROUP.setValue(
+                ParamUtils.getStringParameter(request, "rosterGroup",
+                    SAMessageProperties.ROSTER_GROUP.getDefaultValue()).strip());
+            SAMessageProperties.ROSTER_VISIBLE_TO.setValue(
+                ParamUtils.getStringParameter(request, "rosterVisibleTo", "").strip());
+            SAMessageProperties.DIRECT_MESSAGES.setValue(
+                ParamUtils.getBooleanParameter(request, "directMessages"));
+            SAMessageProperties.MESH_PRESENCE.setValue(
+                ParamUtils.getBooleanParameter(request, "meshPresence"));
+            SAMessageProperties.MESH_TEAM.setValue(
+                ParamUtils.getStringParameter(request, "meshTeam",
+                    SAMessageProperties.MESH_TEAM.getDefaultValue()).strip());
 
             // Rejoins the groups with the new settings, so an interface or address change takes
             // effect without reloading the plugin.
@@ -121,9 +135,8 @@
 <% } else { %>
 
 <p>
-    Bridges ATAK/WinTAK GeoChat on a radio mesh into group chat rooms. The bridge joins the ATAK
-    multicast groups on one of this server's network interfaces; rooms are then bound to individual
-    ATAK conversations from each room's <b>ATAK Bridge</b> page.
+    Bridges ATAK/WinTAK GeoChat on a radio mesh into group chat rooms. Bind a room to an ATAK
+    conversation from that room's <b>ATAK Bridge</b> page.
 </p>
 
 <%-- ── status ────────────────────────────────────────────────────────────── --%>
@@ -242,12 +255,10 @@
 <div class="jive-contentBoxHeader">Configuration file</div>
 <div class="jive-contentBox">
     <p>
-        Everything on this page can also be declared in a <tt>&lt;samessage&gt;</tt> block in
-        <tt><%= StringUtils.escapeHTMLTags(fileConfig.configFile().toString()) %></tt>, which is how
-        a server can arrive already configured instead of being clicked through by hand. The file is
-        read when the plugin starts and whenever you press the button below; what it declares is
-        written into the ordinary settings, so it can be edited here afterwards &mdash; until the
-        next read, which applies the file again.
+        Everything here can also be declared in a <tt>&lt;samessage&gt;</tt> block in
+        <tt><%= StringUtils.escapeHTMLTags(fileConfig.configFile().toString()) %></tt>, so a server
+        can arrive already configured. Read at start-up and on the button below; settings it does
+        not mention are left alone.
     </p>
     <table cellpadding="3" cellspacing="0" border="0" width="100%">
         <tr>
@@ -361,8 +372,7 @@
                 <td>
                     <label for="enabled"><b>Run the bridge on this server</b></label><br>
                     <span class="jive-description">
-                        Leave this off on servers that are not connected to the mesh. The plugin can
-                        be deployed everywhere; only the mesh-connected server should join the groups.
+                        Leave off on servers with no interface on the mesh.
                     </span>
                 </td>
             </tr>
@@ -374,9 +384,8 @@
                            value="<%= StringUtils.escapeForXML(SAMessageProperties.INTERFACE.getValue()) %>">
                     <br>
                     <span class="jive-description">
-                        Interface name or an address on it. Leave empty to let the operating system
-                        choose, which on a multi-homed host is usually the wrong one.
-                        Available here: <%= StringUtils.escapeHTMLTags(String.join(" · ", MulticastTransport.available())) %>
+                        Name or address. Empty lets the OS choose, which is usually wrong here.
+                        Available: <%= StringUtils.escapeHTMLTags(String.join(" · ", MulticastTransport.available())) %>
                     </span>
                 </td>
             </tr>
@@ -405,7 +414,7 @@
                 <td>
                     <input type="text" name="ttl" id="ttl" size="6" value="<%= SAMessageProperties.TTL.getValue() %>">
                     <span class="jive-description">
-                        &nbsp;1 keeps traffic on the local segment, which is what ATAK uses.
+                        &nbsp;Hops allowed. 1 confines traffic to the local segment.
                     </span>
                 </td>
             </tr>
@@ -417,7 +426,7 @@
                 <td>
                     <label for="loopback">Receive our own transmissions back</label><br>
                     <span class="jive-description">
-                        Only needed if another TAK application runs on this same host.
+                        Only if another TAK application runs on this host.
                     </span>
                 </td>
             </tr>
@@ -447,8 +456,8 @@
                     </select>
                     <br>
                     <span class="jive-description">
-                        Protobuf is roughly a third the size of XML, which matters on a radio link.
-                        Automatic negotiation drops to XML if any peer needs it.
+                        Protobuf is about a third the size of XML. Negotiation drops to XML if
+                        any peer needs it.
                     </span>
                 </td>
             </tr>
@@ -459,8 +468,7 @@
                            value="<%= SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue() %>">
                     messages per minute, server-wide<br>
                     <span class="jive-description">
-                        Excess messages are dropped rather than queued: a chat message delivered
-                        minutes late is worse than not delivered at all.
+                        Excess is dropped, not queued.
                     </span>
                 </td>
             </tr>
@@ -471,8 +479,123 @@
                            value="<%= SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue() %>">
                     seconds<br>
                     <span class="jive-description">
-                        Added to each beacon's own expiry before a contact is treated as gone, so a
-                        single lost packet does not make someone flicker out of the room.
+                        Added to each beacon's expiry, so one lost packet does not drop a contact.
+                    </span>
+                </td>
+            </tr>
+        </table>
+    </div>
+
+    <br>
+    <div class="jive-contentBoxHeader">Contact lists and direct messages</div>
+    <div class="jive-contentBox">
+        <%
+            String rosterProblem = com.igniterealtime.openfire.plugin.samessage.bridge.MeshRosterGroup
+                .unavailableReason();
+            int sharedCount = manager.getRosterGroup().size();
+        %>
+        <% if (rosterProblem != null) { %>
+        <p><span class="jive-description"><%= StringUtils.escapeHTMLTags(rosterProblem) %></span></p>
+        <% } %>
+        <table cellpadding="3" cellspacing="0" border="0" width="100%">
+            <tr>
+                <td width="1%" nowrap>
+                    <input type="checkbox" name="rosterSharing" id="rosterSharing"
+                           <%= SAMessageProperties.ROSTER_SHARING.getValue() ? "checked" : "" %>>
+                </td>
+                <td>
+                    <label for="rosterSharing"><b>Show mesh operators in users' contact lists</b></label><br>
+                    <span class="jive-description">
+                        Operators on the air appear in contact lists, online or offline as they
+                        come and go. Nothing is written to LDAP.
+                        <% if (sharedCount >= 0) { %>
+                            Sharing <b><%= sharedCount %></b> contact(s).
+                        <% } %>
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td nowrap><label for="rosterGroup">Group:</label></td>
+                <td>
+                    <input type="text" name="rosterGroup" id="rosterGroup" size="30"
+                           value="<%= StringUtils.escapeForXML(SAMessageProperties.ROSTER_GROUP.getValue()) %>">
+                    <br>
+                    <span class="jive-description">
+                        Created on demand and owned by this plugin. Its membership is rewritten
+                        to match the mesh, so do not put anything else in it.
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td nowrap><label for="rosterVisibleTo">Visible to:</label></td>
+                <td>
+                    <input type="text" name="rosterVisibleTo" id="rosterVisibleTo" size="40"
+                           value="<%= StringUtils.escapeForXML(SAMessageProperties.ROSTER_VISIBLE_TO.getValue()) %>">
+                    <br>
+                    <span class="jive-description">
+                        Groups whose members see the operators, comma-separated; empty means
+                        everybody. LDAP group names go here and are never modified.
+                    </span>
+                </td>
+            </tr>
+            <tr><td colspan="2">&nbsp;</td></tr>
+            <tr>
+                <td width="1%" nowrap>
+                    <input type="checkbox" name="directMessages" id="directMessages"
+                           <%= SAMessageProperties.DIRECT_MESSAGES.getValue() ? "checked" : "" %>>
+                </td>
+                <td>
+                    <label for="directMessages"><b>Allow one-to-one chat with mesh operators</b></label><br>
+                    <span class="jive-description">
+                        Private chat with an operator, carried as a directed GeoChat. Needs no
+                        room binding, so every user gets a route onto the radio.
+                        <% if (manager.getDirectMessages() != null) {
+                            var dmStats = manager.getDirectMessages().stats(); %>
+                            Carried <%= dmStats.toMesh() %> to the mesh,
+                            <%= dmStats.toXmpp() %> back.
+                        <% } %>
+                    </span>
+                </td>
+            </tr>
+            <tr><td colspan="2">&nbsp;</td></tr>
+            <tr>
+                <td width="1%" nowrap>
+                    <input type="checkbox" name="meshPresence" id="meshPresence"
+                           <%= SAMessageProperties.MESH_PRESENCE.getValue() ? "checked" : "" %>>
+                </td>
+                <td>
+                    <label for="meshPresence"><b>Announce chatting users on the mesh</b></label><br>
+                    <span class="jive-description">
+                        Required for operators to reply. ATAK will not open a private conversation
+                        with a user it has never seen beacon, so users are announced as ATAK
+                        contacts while a conversation is live and dropped when it goes quiet.
+                        They appear on operators' maps &mdash; on a mesh a contact and a map marker
+                        are the same object &mdash; so put them on their own team below and hide
+                        that team in ATAK's overlay manager.
+                        <%
+                            var beaconStats = manager.contactBeaconStats();
+                            var unicastStats = manager.unicastStats();
+                        %>
+                        Announcing <%= beaconStats.announced() %> user(s).
+                        <% if (unicastStats.running()) { %>
+                            Replies accepted on <%= unicastStats.endpoint() %>
+                            (<%= unicastStats.received() %> received).
+                        <% } else if (SAMessageProperties.MESH_PRESENCE.getValue()) { %>
+                            <b>Replies cannot be delivered: the listener is not running.</b>
+                        <% } %>
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td width="1%" nowrap>&nbsp;</td>
+                <td>
+                    <label for="meshTeam">Team:</label>
+                    <input type="text" name="meshTeam" id="meshTeam" size="16"
+                           value="<%= StringUtils.escapeForXML(SAMessageProperties.MESH_TEAM.getValue()) %>">
+                    <span class="jive-description">
+                        One of ATAK's teams: White, Yellow, Orange, Magenta, Red, Maroon, Purple,
+                        Dark Blue, Blue, Cyan, Teal, Green, Dark Green, Brown. Pick one no operator
+                        uses, so hiding it hides only these contacts.
                     </span>
                 </td>
             </tr>

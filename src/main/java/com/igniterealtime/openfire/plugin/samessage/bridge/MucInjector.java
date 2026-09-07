@@ -74,12 +74,16 @@ public class MucInjector {
      * Registering first and sweeping second is deliberate — a leave sent before the domain is ours
      * would have the room replying into a domain with no route.</p>
      */
-    public synchronized void start(String subdomain) {
+    public synchronized void start(String subdomain, MeshDirectory directory) {
         if (component != null && component.subdomain().equals(subdomain) && component.isRegistered()) {
+            // Idempotent, but the directory may have been rebuilt since — a component answering
+            // probes through a stale one would report every contact as gone.
+            component.setDirectory(directory);
             return;
         }
         stop();
         MeshComponent registering = new MeshComponent(subdomain);
+        registering.setDirectory(directory);
         if (!registering.register()) return;
         component = registering;
 

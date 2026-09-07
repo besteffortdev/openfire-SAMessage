@@ -10,6 +10,9 @@ import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContactRegistry;
 import com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport;
 import com.igniterealtime.openfire.plugin.samessage.net.ProtocolNegotiator;
+import org.jivesoftware.openfire.XMPPServer;
+import org.jivesoftware.openfire.user.User;
+import org.jivesoftware.openfire.user.UserManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.xmpp.packet.JID;
@@ -42,6 +45,13 @@ public class GeoChatEgress {
     /** Length of the JID hash in the synthetic UID. 12 hex digits is ample against collisions. */
     private static final int UID_HASH_LENGTH = 12;
 
+    /**
+     * Above this many accounts the directory is not walked up front. The opportunistic half of the
+     * index still works, so the cost of the cap is that an operator cannot open a conversation with
+     * someone who has never spoken — not that anything breaks.
+     */
+    private static final int MAX_INDEXED_USERS = 5000;
+
     private final RoomBindingStore bindings;
     private final MeshContactRegistry contacts;
     private final MulticastTransport transport;
@@ -51,6 +61,17 @@ public class GeoChatEgress {
 
     /** Per-room limiters, created on demand for rooms that set their own cap. */
     private final Map<String, RateLimiter> roomLimiters = new ConcurrentHashMap<>();
+
+    /**
+     * Synthetic UID → the XMPP user it stands for: the inverse of {@link #uidFor}, which is a hash
+     * and cannot be undone.
+     *
+     * <p>Needed so a reply typed on a radio can be delivered. It is filled from two directions —
+     * eagerly from the account directory, and opportunistically for every user this class mints a
+     * UID for — and both use {@link #uidFor} itself, so the two halves cannot disagree about what a
+     * user's UID is.</p>
+     */
+    private final Map<String, JID> byUid = new ConcurrentHashMap<>();
 
     private volatile String uidPrefix = "OPENFIRE";
     private volatile String flowTag = "Openfire-SAMessage";
@@ -141,6 +162,136 @@ public class GeoChatEgress {
         return true;
     }
 
+    /**
+     * Transmits a one-to-one message to a single operator as a directed GeoChat.
+     *
+     * <p>ATAK files a private conversation under the <em>other</em> party's callsign, which is why
+     * the chatroom is the recipient's name rather than anything of ours: a reply then comes back
+     * under our callsign, correlated by the pair of UIDs in {@code chatgrp}, and lands as a reply
+     * to this conversation instead of opening a second one.</p>
+     *
+     * <p>Only the server-wide limit applies. The per-room caps exist to stop one busy room
+     * saturating the link; a direct message belongs to no room, and the global limit is what keeps
+     * the total bounded either way.</p>
+     */
+    public boolean sendDirect(JID senderJid, String recipientUid, String recipientCallsign, String body) {
+        if (body == null || body.isBlank()) return false;
+        if (recipientCallsign == null || recipientCallsign.isBlank()) return false;
+
+        if (!globalLimiter.tryAcquire()) {
+            droppedRate.incrementAndGet();
+            Log.warn("rate limit reached; dropping direct message from {} to {}",
+                senderJid, recipientCallsign);
+            return false;
+        }
+
+        String callsign = callsignFor(senderJid);
+        GeoChatMessage message = directMessage(uidFor(senderJid, callsign), callsign,
+            recipientUid, recipientCallsign, body, remarksSourcePrefix);
+
+        CotEvent event = message.toCotEvent(flowTag);
+        loopGuard.remember(event.uid);
+
+        int version = negotiator.negotiatedVersion();
+        byte[] payload = TakFrame.encode(version, TakMessage.of(event));
+        if (payload.length == 0 || !transport.send(MulticastTransport.Channel.CHAT, payload)) {
+            droppedTransport.incrementAndGet();
+            return false;
+        }
+
+        sent.incrementAndGet();
+        Log.debug("sent a direct GeoChat from {} to {} ({} bytes)",
+            callsign, recipientCallsign, payload.length);
+        return true;
+    }
+
+    /**
+     * Builds the GeoChat that carries a private message to one operator.
+     *
+     * <p>Three things make it private rather than a broadcast that happens to name someone, and all
+     * three are needed: {@code chatroom} is the recipient's callsign, so ATAK files it as a
+     * conversation with that person rather than in a room; {@code chatgrp} names both parties by
+     * UID, which is what correlates a reply with this thread; and {@code marti/dest} addresses it,
+     * which is what stops every other client on the segment displaying it.</p>
+     */
+    static GeoChatMessage directMessage(String senderUid, String senderCallsign,
+                                        String recipientUid, String recipientCallsign,
+                                        String body, String remarksSourcePrefix) {
+        GeoChatMessage message = new GeoChatMessage();
+        message.senderUid = senderUid;
+        message.senderCallsign = senderCallsign;
+        message.chatroom = recipientCallsign;
+        // The conversation is identified by the other party's UID where there is one. Falling back
+        // to the callsign keeps a contact we have only ever heard by name addressable, at the cost
+        // of a thread that will not merge with the UID-keyed one if the UID turns up later.
+        message.chatroomId = recipientUid == null || recipientUid.isBlank()
+            ? recipientCallsign : recipientUid;
+        message.source = remarksSourcePrefix + "." + senderUid;
+        message.text = body;
+        message.time = System.currentTimeMillis();
+        if (recipientUid != null && !recipientUid.isBlank()) message.memberUids.add(recipientUid);
+        message.destinations.add(recipientCallsign);
+        return message;
+    }
+
+    /**
+     * The callsign an XMPP user appears under when they message an operator directly.
+     *
+     * <p>The account name, because a direct message has no room and therefore no nickname to
+     * borrow. The same person can consequently reach the mesh under two names — their nickname from
+     * a room, their account name from a direct message — but their <em>UID</em> is the same either
+     * way, and ATAK correlates contacts by UID, so the two do not fragment into two contacts.</p>
+     */
+    // Package-private rather than private: MeshContactBeacon must announce a contact under exactly
+    // the callsign and UID a private message will carry, and the only way to guarantee that is for
+    // both to come from here.
+    static String callsignFor(JID senderJid) {
+        if (senderJid == null || senderJid.getNode() == null || senderJid.getNode().isBlank()) {
+            return "openfire";
+        }
+        return senderJid.getNode();
+    }
+
+    // ── finding the XMPP user behind a synthetic UID ────────────────────────────
+
+    /**
+     * Learns the accounts on this server, so an operator can start a conversation with someone who
+     * has not spoken on the mesh yet.
+     *
+     * <p>Skipped on a large directory. An LDAP-backed server can enumerate slowly enough to matter
+     * during plugin start-up, and the cost of skipping is small and self-correcting: the index
+     * still fills in for anyone who sends a message.</p>
+     */
+    public void indexUsers() {
+        try {
+            UserManager users = UserManager.getInstance();
+            int count = users.getUserCount();
+            if (count > MAX_INDEXED_USERS) {
+                Log.info("{} accounts is too many to index up front; mesh operators will be able "
+                    + "to reply to XMPP users, but not to open a conversation first", count);
+                return;
+            }
+            for (User user : users.getUsers()) {
+                JID jid = XMPPServer.getInstance().createJID(user.getUsername(), null);
+                byUid.put(uidFor(jid, user.getUsername()), jid.asBareJID());
+            }
+            Log.debug("indexed {} account(s) for direct messages from the mesh", byUid.size());
+        } catch (Exception e) {
+            Log.warn("could not index accounts for direct messages from the mesh: {}", e.getMessage());
+        }
+    }
+
+    /** The XMPP user a synthetic UID stands for, or null if it is not one of ours. */
+    public JID userFor(String syntheticUid) {
+        if (syntheticUid == null) return null;
+        return byUid.get(syntheticUid);
+    }
+
+    /** Whether a UID was minted by this bridge — true even for a user we cannot resolve. */
+    public boolean isOurUid(String uid) {
+        return uid != null && uid.startsWith(uidPrefix + ".");
+    }
+
     private boolean permitted(RoomBinding binding) {
         if (!globalLimiter.tryAcquire()) return false;
         if (binding.egressMaxPerMinute <= 0) return true;
@@ -164,15 +315,21 @@ public class GeoChatEgress {
      */
     String uidFor(JID senderJid, String nickname) {
         String seed = senderJid != null ? senderJid.toBareJID() : "nick:" + nickname;
+        String uid;
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(seed.getBytes(StandardCharsets.UTF_8));
             String hex = HexFormat.of().formatHex(digest).substring(0, UID_HASH_LENGTH);
-            return uidPrefix + "." + hex;
+            uid = uidPrefix + "." + hex;
         } catch (NoSuchAlgorithmException e) {
             // SHA-256 is mandated by the Java platform; if it is genuinely missing, a readable
             // fallback beats failing to deliver the message.
-            return uidPrefix + "." + Integer.toHexString(seed.hashCode());
+            uid = uidPrefix + "." + Integer.toHexString(seed.hashCode());
         }
+        // Recorded here rather than at the call sites so that every UID this bridge puts on the
+        // air is one a reply can be routed back through — there is no path that mints one without
+        // passing through this method.
+        if (senderJid != null) byUid.put(uid, senderJid.asBareJID());
+        return uid;
     }
 
     public Stats stats() {

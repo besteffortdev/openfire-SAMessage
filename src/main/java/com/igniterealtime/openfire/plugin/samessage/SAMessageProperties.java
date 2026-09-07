@@ -116,6 +116,107 @@ public final class SAMessageProperties {
     public static final SystemProperty<String> MESH_SUBDOMAIN =
         stringProp("plugin.samessage.meshSubdomain", "mesh");
 
+    // ── roster sharing ──────────────────────────────────────────────────────────
+
+    /**
+     * Whether mesh operators appear in ordinary users' contact lists, not just in bridged rooms.
+     *
+     * <p>Off by default, and for a stronger reason than the other switches: this one writes group
+     * membership rows and changes what every user on the server sees in their client. Turning it on
+     * is a decision about the whole server, not just about this plugin.</p>
+     */
+    public static final SystemProperty<Boolean> ROSTER_SHARING =
+        boolProp("plugin.samessage.rosterSharing", false);
+
+    /**
+     * The Openfire group mesh contacts are placed in. Created on demand, owned entirely by this
+     * plugin, and emptied when the bridge stops — so nothing else should be put in it by hand.
+     *
+     * <p>Nothing is ever written to LDAP or Active Directory. On a server whose groups come from
+     * LDAP this group has to live in the local database instead, which needs Openfire's
+     * {@code HybridGroupProvider} configured with {@code DefaultGroupProvider} as one of its
+     * providers; without that the group provider is read-only and roster sharing reports that it
+     * cannot proceed rather than failing silently.</p>
+     */
+    public static final SystemProperty<String> ROSTER_GROUP =
+        stringProp("plugin.samessage.rosterGroup", "ATAK Mesh");
+
+    /**
+     * Who sees the mesh contacts: empty for everybody, or a comma-separated list of group names
+     * whose members see them. <em>This</em> is where LDAP group names go — the LDAP groups are the
+     * audience, which is what Openfire's sharing model is built for, rather than the container.
+     */
+    public static final SystemProperty<String> ROSTER_VISIBLE_TO =
+        stringProp("plugin.samessage.rosterVisibleTo", "");
+
+    /**
+     * Whether a one-to-one chat with a mesh contact is carried to and from the radio.
+     *
+     * <p>Off by default like every other path to the air: a room has a binding an admin chose, but
+     * a direct message needs no configuration at all, so switching this on gives every user on the
+     * server their own route onto a shared radio segment. The server-wide outbound rate limit still
+     * applies.</p>
+     */
+    public static final SystemProperty<Boolean> DIRECT_MESSAGES =
+        boolProp("plugin.samessage.directMessages", false);
+
+    // ── mesh presence for XMPP users ────────────────────────────────────────────
+
+    /**
+     * Whether XMPP users in a private conversation are announced on the mesh as ATAK contacts.
+     *
+     * <p>Off by default. This is the switch that makes one-to-one chat work in both directions —
+     * ATAK will not open a private conversation with a UID that never beaconed — but it also puts
+     * those users on operators' maps, because on a mesh a contact and a map marker are the same
+     * object. Only users actually in a conversation are announced, so the cost to the radio link
+     * is proportional to traffic rather than to the size of the server.</p>
+     */
+    public static final SystemProperty<Boolean> MESH_PRESENCE =
+        boolProp("plugin.samessage.meshPresence", false);
+
+    /**
+     * ATAK team the announced users join. Its real purpose is map hygiene: an operator can hide a
+     * whole team in ATAK's overlay manager and keep the contacts without the icons, which is the
+     * only way to separate the two. Give it a team no real operator uses.
+     *
+     * <p>Must be one of ATAK's fixed palette — White, Yellow, Orange, Magenta, Red, Maroon,
+     * Purple, Dark Blue, Blue, Cyan, Teal, Green, Dark Green, Brown — an arbitrary string is
+     * ignored by the client.</p>
+     */
+    public static final SystemProperty<String> MESH_TEAM =
+        stringProp("plugin.samessage.meshTeam", "White");
+
+    /** Role shown against announced users; cosmetic, but ATAK expects the attribute. */
+    public static final SystemProperty<String> MESH_ROLE =
+        stringProp("plugin.samessage.meshRole", "Team Member");
+
+    /**
+     * How long an announced contact stays valid before ATAK expires it. Re-announced well inside
+     * this window; raising it makes contacts survive more packet loss, lowering it makes them
+     * disappear faster once the bridge stops.
+     */
+    public static final SystemProperty<Integer> MESH_CONTACT_STALE_SECONDS =
+        intProp("plugin.samessage.meshContactStaleSeconds", 180, 30, 3600);
+
+    /**
+     * How long after their last private message a user keeps being announced. This is what bounds
+     * the feature: when it elapses the contact is expired on the spot rather than left to fade,
+     * so an operator's contact list tracks who is actually talking to them.
+     */
+    public static final SystemProperty<Integer> MESH_ACTIVE_TTL_SECONDS =
+        intProp("plugin.samessage.meshActiveTtlSeconds", 900, 60, 86400);
+
+    /**
+     * TCP port the bridge accepts direct CoT on, and the port advertised in every announced
+     * contact's {@code endpoint}.
+     *
+     * <p>4242 is what ATAK connects to by default. The two uses cannot be separated: an operator's
+     * client copies the advertised endpoint verbatim, so changing this changes where replies are
+     * expected as well as where they are accepted.</p>
+     */
+    public static final SystemProperty<Integer> UNICAST_PORT =
+        intProp("plugin.samessage.unicastPort", 4242, 1, 65535);
+
     // ── behaviour ───────────────────────────────────────────────────────────────
 
     /**

@@ -1,25 +1,33 @@
 package com.igniterealtime.openfire.plugin.samessage;
 
+import com.igniterealtime.openfire.plugin.samessage.bridge.DirectMessageBridge;
 import com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatEgress;
 import com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatIngress;
 import com.igniterealtime.openfire.plugin.samessage.bridge.LoopGuard;
+import com.igniterealtime.openfire.plugin.samessage.bridge.MeshContactBeacon;
 import com.igniterealtime.openfire.plugin.samessage.bridge.MeshPresenceBridge;
+import com.igniterealtime.openfire.plugin.samessage.bridge.MeshRosterGroup;
 import com.igniterealtime.openfire.plugin.samessage.bridge.MucInjector;
 import com.igniterealtime.openfire.plugin.samessage.cot.TakFrame;
+import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContactRegistry;
 import com.igniterealtime.openfire.plugin.samessage.net.CotListener;
 import com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport;
 import com.igniterealtime.openfire.plugin.samessage.net.ProtocolNegotiator;
+import com.igniterealtime.openfire.plugin.samessage.net.UnicastCotServer;
 import org.jivesoftware.openfire.XMPPServer;
 import org.jivesoftware.openfire.muc.MUCEventDispatcher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.xmpp.packet.JID;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -47,9 +55,16 @@ public class SAMessageManager implements CotListener {
     /** How often expired mesh contacts are swept out of the roster. */
     private static final int SWEEP_INTERVAL_SECONDS = 15;
 
+    /**
+     * How often announced XMPP contacts are re-beaconed. Well inside the shortest permitted
+     * stale time so a contact never expires between beacons on a lossy link.
+     */
+    private static final int CONTACT_BEACON_INTERVAL_SECONDS = 20;
+
     private final RoomBindingStore bindings = new RoomBindingStore();
     private final MeshContactRegistry contacts = new MeshContactRegistry();
     private final MucInjector injector = new MucInjector();
+    private final MeshRosterGroup rosterGroup = new MeshRosterGroup();
     private final SAMessageFileConfig fileConfig = new SAMessageFileConfig();
 
     private RoomDefaults defaults;
@@ -58,6 +73,9 @@ public class SAMessageManager implements CotListener {
     private ProtocolNegotiator negotiator;
     private GeoChatIngress ingress;
     private GeoChatEgress egress;
+    private DirectMessageBridge directMessages;
+    private MeshContactBeacon contactBeacon;
+    private UnicastCotServer unicast;
     private MeshPresenceBridge presenceBridge;
     private MucEventBridge mucListener;
     private ScheduledExecutorService scheduler;
@@ -95,12 +113,32 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.REMARKS_SOURCE_PREFIX.getValue(),
             SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue());
 
+        // Accepts operators' replies. A private conversation is asymmetric on a mesh: we transmit
+        // on the GeoChat group, but ATAK answers by connecting to the endpoint our contact beacon
+        // advertises — so without this listener every reply is met with a TCP reset.
+        unicast = new UnicastCotServer(this);
+
+        // Announces XMPP users as ATAK contacts while they are in a conversation, which is what
+        // gives an operator's client something to hold that conversation with.
+        contactBeacon = new MeshContactBeacon(transport, negotiator, egress, loopGuard);
+        contactBeacon.setUnicastServer(unicast);
+        configureContactBeacon();
+
+        // Answers "who is behind this address" and carries private messages, for the component
+        // below. Built before it because the component is useless without it: a probe answered
+        // through a null directory reports every contact as gone.
+        directMessages = new DirectMessageBridge(contacts, egress, injector, rosterGroup, contactBeacon);
+        ingress.setDirect(directMessages);
+        egress.indexUsers();
+
         // Claims mesh.<domain> so mesh operators have a routable address, and clears out any
         // occupants a previous incarnation left behind. Must happen before the listener is
         // registered: MucEventBridge asks the injector whether a JID is ours on every room event.
-        injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue());
+        injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue(), directMessages);
 
-        presenceBridge = new MeshPresenceBridge(bindings, contacts, injector);
+        startRosterSharing();
+
+        presenceBridge = new MeshPresenceBridge(bindings, contacts, injector, rosterGroup);
         contacts.addListener(presenceBridge);
 
         // Created before the MUC listener, which hands it the roster work it must not do on
@@ -131,6 +169,19 @@ public class SAMessageManager implements CotListener {
         // explicitly withdrawn stays in its room until the server restarts, unreachable and
         // unremovable. That cleanup is the one part of shutdown that cannot be deferred.
         if (mucListener != null) MUCEventDispatcher.removeListener(mucListener);
+        // Presence before the group, and the group before the domain goes away: a contact whose
+        // roster entry is removed while it still shows as available leaves clients holding presence
+        // for a JID they can no longer probe, and the domain has to still be ours to send from.
+        try {
+            if (presenceBridge != null) presenceBridge.withdrawPresence();
+        } catch (Exception e) {
+            Log.warn("could not withdraw mesh presence", e);
+        }
+        try {
+            rosterGroup.stop();
+        } catch (Exception e) {
+            Log.warn("could not empty the shared contact-list group", e);
+        }
         try {
             injector.stop();
         } catch (Exception e) {
@@ -143,6 +194,27 @@ public class SAMessageManager implements CotListener {
         }
         contacts.clear();
         Log.info("SAMessageBridge stopped");
+    }
+
+    /**
+     * Brings the shared contact-list group into line with the switch and the current mesh, or
+     * empties it when roster sharing has been turned off.
+     *
+     * <p>Called on start and on every settings change, so switching the feature off through the
+     * admin console withdraws the contacts immediately rather than at the next restart.</p>
+     */
+    private void startRosterSharing() {
+        if (!SAMessageProperties.ROSTER_SHARING.getValue()) {
+            rosterGroup.stop();
+            return;
+        }
+        List<JID> live = new ArrayList<>();
+        for (MeshContact contact : contacts.all()) {
+            JID jid = injector.jidFor(contact.uid, contact.displayName());
+            if (jid != null) live.add(jid);
+        }
+        rosterGroup.start(SAMessageProperties.ROSTER_GROUP.getValue(),
+            SAMessageProperties.ROSTER_VISIBLE_TO.getValue(), live);
     }
 
     /** Joins the multicast groups and starts the periodic tasks. Safe to call when already up. */
@@ -171,13 +243,50 @@ public class SAMessageManager implements CotListener {
             return;
         }
 
+        // Only worth binding when contacts are actually announced: the port is advertised in those
+        // beacons and has no other purpose, so opening it otherwise is exposure with no function.
+        if (SAMessageProperties.MESH_PRESENCE.getValue()) {
+            try {
+                unicast.start(SAMessageProperties.INTERFACE.getValue(),
+                    SAMessageProperties.UNICAST_PORT.getValue());
+            } catch (IOException e) {
+                // Not fatal. Announcing contacts still makes operators able to see and be messaged
+                // by XMPP users; it is only their replies that cannot be delivered, so say exactly
+                // that rather than failing the whole transport.
+                Log.error("the unicast CoT listener could not start: {}. Mesh operators will "
+                    + "receive one-to-one messages but their replies will not be delivered.",
+                    e.getMessage());
+            }
+        }
+
         int announceSeconds = SAMessageProperties.TAK_CONTROL_INTERVAL_SECONDS.getValue();
         scheduler.scheduleWithFixedDelay(this::announce, 2, announceSeconds, TimeUnit.SECONDS);
         scheduler.scheduleWithFixedDelay(contacts::sweep,
             SWEEP_INTERVAL_SECONDS, SWEEP_INTERVAL_SECONDS, TimeUnit.SECONDS);
+        // Comfortably inside the contact stale window, so an announced contact never flickers.
+        scheduler.scheduleWithFixedDelay(contactBeacon::beacon,
+            CONTACT_BEACON_INTERVAL_SECONDS, CONTACT_BEACON_INTERVAL_SECONDS, TimeUnit.SECONDS);
+    }
+
+    /** Applies the announced-contact settings; separate so {@link #reconfigure} can reuse it. */
+    private void configureContactBeacon() {
+        contactBeacon.configure(
+            SAMessageProperties.MESH_TEAM.getValue(),
+            SAMessageProperties.MESH_ROLE.getValue(),
+            SAMessageProperties.MESH_CONTACT_STALE_SECONDS.getValue(),
+            SAMessageProperties.MESH_ACTIVE_TTL_SECONDS.getValue(),
+            SAMessageProperties.FLOW_TAG.getValue());
     }
 
     public synchronized void stopTransport() {
+        // Expire the announced contacts before the socket goes away — the withdrawal is itself a
+        // beacon, so it has to be transmitted while there is still a transport to transmit it on.
+        try {
+            if (contactBeacon != null) contactBeacon.withdrawAll();
+        } catch (Exception e) {
+            Log.warn("could not withdraw announced mesh contacts", e);
+        }
+        if (unicast != null) unicast.stop();
         if (transport != null && transport.isRunning()) transport.stop();
         transportRunning = false;
     }
@@ -189,7 +298,8 @@ public class SAMessageManager implements CotListener {
     public synchronized void reconfigure() {
         // Idempotent unless the subdomain itself changed, in which case it withdraws every occupant
         // from the old domain before claiming the new one.
-        injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue());
+        injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue(), directMessages);
+        startRosterSharing();
         contacts.setGraceSeconds(SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue());
         loopGuard.configure(SAMessageProperties.UID_PREFIX.getValue(),
             SAMessageProperties.FLOW_TAG.getValue());
@@ -199,6 +309,7 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.FLOW_TAG.getValue(),
             SAMessageProperties.REMARKS_SOURCE_PREFIX.getValue(),
             SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue());
+        configureContactBeacon();
 
         stopTransport();
         if (SAMessageProperties.ENABLED.getValue()) startTransport();
@@ -281,6 +392,20 @@ public class SAMessageManager implements CotListener {
         return lastStartError;
     }
 
+    /** Announced-contact counters for the admin console. */
+    public MeshContactBeacon.Stats contactBeaconStats() {
+        return contactBeacon == null
+            ? new MeshContactBeacon.Stats(false, 0, "", null, 0, 0)
+            : contactBeacon.stats();
+    }
+
+    /** Unicast listener counters for the admin console. */
+    public UnicastCotServer.Stats unicastStats() {
+        return unicast == null
+            ? new UnicastCotServer.Stats(false, null, 0, 0, 0, 0, 0)
+            : unicast.stats();
+    }
+
     public RoomBindingStore getBindings() {
         return bindings;
     }
@@ -315,5 +440,13 @@ public class SAMessageManager implements CotListener {
 
     public MeshPresenceBridge getPresenceBridge() {
         return presenceBridge;
+    }
+
+    public MeshRosterGroup getRosterGroup() {
+        return rosterGroup;
+    }
+
+    public DirectMessageBridge getDirectMessages() {
+        return directMessages;
     }
 }

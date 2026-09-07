@@ -44,6 +44,7 @@ import java.util.function.Predicate;
  *     <behaviour protocol="auto" egressPerMinute="60" contactGraceSeconds="60"
  *                announceSeconds="60" uidPrefix="OPENFIRE" flowTag="Openfire-SAMessage"
  *                remarksSource="BAO.F.ATAK"/>
+ *     <roster sharing="true" group="ATAK Mesh" visibleTo="Ops,Field" directMessages="true"/>
  *     <defaults direction="BOTH" occupants="true">
  *       <rule pattern="cyan-*" chatroom="Cyan"/>
  *       <rule pattern="mesh-*" chatroom="All Chat Rooms"/>
@@ -166,7 +167,8 @@ public class SAMessageFileConfig {
         List<String> warnings = new ArrayList<>();
         int settings = applyBool(root, "enabled", SAMessageProperties.ENABLED, warnings)
             + applyMesh(root.element("mesh"), warnings)
-            + applyBehaviour(root.element("behaviour"), warnings);
+            + applyBehaviour(root.element("behaviour"), warnings)
+            + applyRoster(root.element("roster"), warnings);
 
         int rules = applyDefaults(manager, root.element("defaults"), warnings);
 
@@ -242,6 +244,25 @@ public class SAMessageFileConfig {
                 "a non-empty tag", warnings)
             + applyString(behaviour, "remarksSource", SAMessageProperties.REMARKS_SOURCE_PREFIX,
                 NOT_EMPTY, "a non-empty prefix", warnings);
+    }
+
+    /**
+     * {@code <roster>} — whether mesh operators appear in ordinary contact lists, which group holds
+     * them, who sees it, and whether they can be messaged privately.
+     *
+     * <p>{@code visibleTo} is the one attribute that may legitimately be set to nothing: empty
+     * means everybody, which is different from unset. It is therefore applied through the
+     * everything-accepting validator rather than a non-empty one.</p>
+     */
+    private int applyRoster(Element roster, List<String> warnings) {
+        if (roster == null) return 0;
+
+        return applyBool(roster, "sharing", SAMessageProperties.ROSTER_SHARING, warnings)
+            + applyString(roster, "group", SAMessageProperties.ROSTER_GROUP, NOT_EMPTY,
+                "a group name", warnings)
+            + applyString(roster, "visibleTo", SAMessageProperties.ROSTER_VISIBLE_TO, ANYTHING,
+                null, warnings)
+            + applyBool(roster, "directMessages", SAMessageProperties.DIRECT_MESSAGES, warnings);
     }
 
     /**

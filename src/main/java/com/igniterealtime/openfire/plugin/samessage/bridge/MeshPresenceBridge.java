@@ -34,11 +34,14 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
     private final RoomBindingStore bindings;
     private final MeshContactRegistry contacts;
     private final MucInjector injector;
+    private final MeshRosterGroup roster;
 
-    public MeshPresenceBridge(RoomBindingStore bindings, MeshContactRegistry contacts, MucInjector injector) {
+    public MeshPresenceBridge(RoomBindingStore bindings, MeshContactRegistry contacts,
+                              MucInjector injector, MeshRosterGroup roster) {
         this.bindings = bindings;
         this.contacts = contacts;
         this.injector = injector;
+        this.roster = roster;
     }
 
     @Override
@@ -48,6 +51,7 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
                 injector.announce(binding.roomJid, contact.uid, contact.displayName(), statusOf(contact));
             }
         }
+        share(contact);
     }
 
     /**
@@ -76,12 +80,87 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
                 injector.announce(binding.roomJid, contact.uid, contact.displayName(), statusOf(contact));
             }
         }
+
+        // A rename is a change of address on the roster too, and in the same direction: the old one
+        // has to go before the new one arrives, or the contact appears twice under both names.
+        if (renamed) {
+            JID previous = injector.jidFor(contact.uid, previousCallsign);
+            if (previous != null) {
+                roster.remove(previous);
+                announce(previous, null);
+            }
+        }
+        share(contact);
     }
 
     @Override
     public void onContactExpired(MeshContact contact) {
         for (RoomBinding binding : bindings.all()) {
             injector.leave(binding.roomJid, contact.uid, contact.displayName());
+        }
+
+        JID jid = injector.jidFor(contact.uid, contact.displayName());
+        if (jid != null) {
+            roster.remove(jid);
+            // Pushed rather than left to be discovered: nothing probes for a contact that has gone,
+            // so without this the operator stays showing as on the air in every roster forever.
+            announce(jid, null);
+        }
+    }
+
+    // ── roster sharing ──────────────────────────────────────────────────────────
+
+    /** Makes one contact visible in rosters, and tells anyone watching that they are on the air. */
+    private void share(MeshContact contact) {
+        JID jid = injector.jidFor(contact.uid, contact.displayName());
+        if (jid == null) return;
+        roster.add(jid);
+        announce(jid, statusOf(contact));
+    }
+
+    /** Brings the roster group in line with everyone currently on the air. */
+    public void syncRoster() {
+        List<JID> live = new ArrayList<>();
+        for (MeshContact contact : contacts.all()) {
+            JID jid = injector.jidFor(contact.uid, contact.displayName());
+            if (jid != null) live.add(jid);
+        }
+        roster.retainOnly(live);
+        for (MeshContact contact : contacts.all()) {
+            JID jid = injector.jidFor(contact.uid, contact.displayName());
+            if (jid != null) announce(jid, statusOf(contact));
+        }
+    }
+
+    /**
+     * Tells everyone the roster made interested in this address whether the contact is on the air.
+     *
+     * <p>Unlike a room, which delivers presence to its occupants itself, a roster contact's
+     * availability is ours to publish. A status of null means gone.</p>
+     */
+    private void announce(JID contactJid, String status) {
+        MeshComponent component = injector.component();
+        if (component == null) return;
+        try {
+            component.broadcastPresence(contactJid, status);
+        } catch (Exception e) {
+            Log.debug("could not publish presence for {}: {}", contactJid, e.getMessage());
+        }
+    }
+
+    /** Reports every mesh contact as gone. Used on shutdown, before the domain is given up. */
+    public void withdrawPresence() {
+        MeshComponent component = injector.component();
+        if (component == null) return;
+        List<JID> all = new ArrayList<>();
+        for (MeshContact contact : contacts.all()) {
+            JID jid = injector.jidFor(contact.uid, contact.displayName());
+            if (jid != null) all.add(jid);
+        }
+        try {
+            component.withdrawPresence(all);
+        } catch (Exception e) {
+            Log.warn("could not withdraw mesh presence on shutdown", e);
         }
     }
 
@@ -123,7 +202,7 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
         if (!belong.isEmpty()) Log.debug("{} mesh contact(s) belong in {}", belong.size(), roomJid);
     }
 
-    /** Brings every bound room's roster in line with the current mesh. */
+    /** Brings every bound room's roster, and the shared contact-list group, in line with the mesh. */
     public void syncAll() {
         for (RoomBinding binding : bindings.all()) {
             try {
@@ -131,6 +210,11 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
             } catch (Exception e) {
                 Log.warn("could not sync the mesh roster into {}", binding.roomJid, e);
             }
+        }
+        try {
+            syncRoster();
+        } catch (Exception e) {
+            Log.warn("could not sync the shared contact-list group", e);
         }
     }
 

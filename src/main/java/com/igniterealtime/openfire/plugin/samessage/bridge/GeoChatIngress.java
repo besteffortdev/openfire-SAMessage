@@ -25,6 +25,9 @@ public class GeoChatIngress {
     private final MucInjector injector;
     private final LoopGuard loopGuard;
 
+    /** Null until direct messaging is wired up; the room path does not depend on it. */
+    private volatile DirectMessageBridge direct;
+
     private final AtomicLong delivered = new AtomicLong();
     private final AtomicLong droppedOwn = new AtomicLong();
     private final AtomicLong droppedDuplicate = new AtomicLong();
@@ -36,6 +39,10 @@ public class GeoChatIngress {
         this.contacts = contacts;
         this.injector = injector;
         this.loopGuard = loopGuard;
+    }
+
+    public void setDirect(DirectMessageBridge direct) {
+        this.direct = direct;
     }
 
     /**
@@ -68,6 +75,19 @@ public class GeoChatIngress {
         // Hearing from someone is proof they are on the air, even if their position beacon has
         // not arrived yet — on a lossy link chat may be the first thing we get from a contact.
         MeshContact contact = contacts.touch(message.senderUid, message.senderCallsign);
+
+        // A message naming one of our users is a private conversation, and is answered here rather
+        // than falling through. Deliberately ahead of the room lookup: an operator's reply carries
+        // our callsign as its chatroom, which on an unlucky day is also the name of a bound room —
+        // and putting a private message into a room shows it to everyone in it.
+        DirectMessageBridge dm = direct;
+        if (dm != null && dm.isAddressedToUs(message)) {
+            if (dm.deliver(message, contact)) {
+                delivered.incrementAndGet();
+                return true;
+            }
+            return false;
+        }
 
         List<RoomBinding> targets = bindings.forChatroom(message.chatroom);
         if (targets.isEmpty()) {

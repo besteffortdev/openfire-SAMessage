@@ -122,4 +122,84 @@ public final class TakFrame {
         }
         return encodeMesh(message);
     }
+
+    // ── stream framing ──────────────────────────────────────────────────────────
+
+    /**
+     * Largest single frame accepted off a stream. A length varint is attacker-controlled on a
+     * shared segment, so it is bounded before a byte is allocated; the same cap ends an XML
+     * document that never closes.
+     */
+    private static final int MAX_STREAM_FRAME = 1 << 20;
+
+    /** The tag that ends a CoT XML document, so a stream can be split without a parser. */
+    private static final byte[] XML_TERMINATOR = "</event>".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+
+    /**
+     * Reads one frame from a connected stream, in whichever of the two formats a peer uses.
+     *
+     * <p>Separate from {@link #decode} because a stream has no message boundaries: the datagram
+     * decoder can assume one packet is one frame and reject the stream layout outright, whereas
+     * here the length varint <em>is</em> the boundary. For XML there is no length at all, so the
+     * document is read up to its closing tag — which is sound for CoT specifically, since
+     * {@code <event>} is the root element and cannot nest.</p>
+     *
+     * @return the decoded frame, or null at a clean end of stream
+     * @throws CotParseException if the frame is malformed or exceeds {@link #MAX_STREAM_FRAME}
+     */
+    public static Decoded readStream(java.io.InputStream in) throws java.io.IOException, CotParseException {
+        int first = in.read();
+        if (first < 0) return null;
+
+        if (first != MAGIC) {
+            return new Decoded(VERSION_XML, TakMessage.of(readXmlDocument(in, first)));
+        }
+
+        long length = readVarint(in);
+        if (length <= 0 || length > MAX_STREAM_FRAME) {
+            throw new CotParseException("TAK stream frame declares an unusable length of " + length);
+        }
+        byte[] payload = in.readNBytes((int) length);
+        if (payload.length != length) {
+            throw new CotParseException("TAK stream frame truncated: wanted " + length
+                + " bytes, got " + payload.length);
+        }
+        return new Decoded(VERSION_PROTOBUF, TakProtobuf.decode(payload, 0, payload.length));
+    }
+
+    /** Accumulates bytes up to and including the closing {@code </event>} tag, then parses. */
+    private static CotEvent readXmlDocument(java.io.InputStream in, int firstByte)
+        throws java.io.IOException, CotParseException {
+
+        java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream(1024);
+        buffer.write(firstByte);
+
+        int matched = 0;
+        while (matched < XML_TERMINATOR.length) {
+            int b = in.read();
+            if (b < 0) throw new CotParseException("stream ended inside a CoT XML document");
+            buffer.write(b);
+            if (buffer.size() > MAX_STREAM_FRAME) {
+                throw new CotParseException("CoT XML document exceeded " + MAX_STREAM_FRAME + " bytes");
+            }
+            // Restart on mismatch rather than tracking partial overlaps: the terminator has no
+            // repeated prefix, so a naive reset cannot miss an occurrence.
+            matched = b == XML_TERMINATOR[matched] ? matched + 1 : (b == XML_TERMINATOR[0] ? 1 : 0);
+        }
+
+        byte[] document = buffer.toByteArray();
+        return CotXml.parse(document, 0, document.length);
+    }
+
+    /** Reads a base-128 varint a byte at a time, which is all a stream permits. */
+    private static long readVarint(java.io.InputStream in) throws java.io.IOException, CotParseException {
+        long value = 0;
+        for (int shift = 0; shift < 64; shift += 7) {
+            int b = in.read();
+            if (b < 0) throw new CotParseException("stream ended inside a length varint");
+            value |= (long) (b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return value;
+        }
+        throw new CotParseException("length varint is longer than 64 bits");
+    }
 }

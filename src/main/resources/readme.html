@@ -43,6 +43,140 @@
     to an ATAK chatroom or team from the room's <em>ATAK Bridge</em> settings page.
 </p>
 
+<h2>Mesh operators in contact lists</h2>
+
+<p>
+    Switch on <em>Show mesh operators in users' contact lists</em> and each operator currently on
+    the air appears in ordinary users' rosters, showing as online or offline as they come and go,
+    with their ATAK team as their status. Turn on <em>Allow one-to-one chat</em> as well and they
+    can be messaged privately: the message goes out as a directed GeoChat, and the operator's reply
+    comes back as an ordinary one-to-one chat.
+</p>
+
+<p>
+    This works through Openfire's own <strong>Contact List (Roster) Sharing</strong>. The plugin
+    keeps one group &mdash; <code>ATAK Mesh</code> by default &mdash; holding exactly the operators
+    on the air, and shares it with whoever you name. Nothing is stored in any user's roster: a
+    contact that exists only because of a shared group is built in memory, so when an operator goes
+    off the air they leave every contact list with nothing left behind.
+</p>
+
+<h3>With LDAP or Active Directory</h3>
+
+<p>
+    <strong>No AD object is ever created or modified.</strong> Your LDAP groups are named under
+    <em>Visible to</em>, which decides <em>who sees</em> the mesh operators &mdash; they are the
+    audience, not the container. The operators themselves live in the plugin's own group.
+</p>
+
+<p>
+    That group has to live in Openfire's own database, so on a server whose groups come from LDAP the
+    group provider is read-only and nothing can be created &mdash; the settings page says so rather
+    than the feature quietly doing nothing. Chain a writable provider behind the LDAP one under
+    <em>Server &rarr; Server Manager &rarr; System Properties</em>:
+</p>
+
+<table border="1" cellpadding="4" cellspacing="0">
+    <tr><th>Property</th><th>Value</th></tr>
+    <tr>
+        <td><code>provider.group.className</code></td>
+        <td><code>org.jivesoftware.openfire.group.HybridGroupProvider</code></td>
+    </tr>
+    <tr>
+        <td><code>hybridGroupProvider.primaryProvider.className</code></td>
+        <td>whatever <code>provider.group.className</code> was &mdash; e.g.
+            <code>org.jivesoftware.openfire.ldap.LdapGroupProvider</code></td>
+    </tr>
+    <tr>
+        <td><code>hybridGroupProvider.secondaryProvider.className</code></td>
+        <td><code>org.jivesoftware.openfire.group.DefaultGroupProvider</code></td>
+    </tr>
+</table>
+
+<p>
+    Openfire then looks each group up in LDAP first and falls back to its own database, so existing
+    groups behave exactly as before, and a group that exists in neither &mdash; which is what
+    <code>ATAK Mesh</code> is &mdash; is created in the database. Set the primary provider to the
+    class that was there before, not to something else, or the existing groups will stop resolving.
+</p>
+
+<p>
+    The same three settings can be written into <code>conf/openfire.xml</code>, which is what you
+    want for a server built from a template:
+</p>
+
+<pre>
+&lt;jive&gt;
+  &lt;provider&gt;
+    &lt;group&gt;
+      &lt;className&gt;org.jivesoftware.openfire.group.HybridGroupProvider&lt;/className&gt;
+    &lt;/group&gt;
+  &lt;/provider&gt;
+  &lt;hybridGroupProvider&gt;
+    &lt;primaryProvider&gt;
+      &lt;className&gt;org.jivesoftware.openfire.ldap.LdapGroupProvider&lt;/className&gt;
+    &lt;/primaryProvider&gt;
+    &lt;secondaryProvider&gt;
+      &lt;className&gt;org.jivesoftware.openfire.group.DefaultGroupProvider&lt;/className&gt;
+    &lt;/secondaryProvider&gt;
+  &lt;/hybridGroupProvider&gt;
+&lt;/jive&gt;
+</pre>
+
+<p>
+    <strong>One caveat, and it decides whether this works.</strong> Openfire reads settings from its
+    database, not from this file. Each one is copied out of the file into the database once, the
+    first time it is registered, and <em>only if the database does not already have it</em>. So the
+    XML above takes effect on a server that has never had these settings &mdash; a fresh install or
+    a rebuilt one &mdash; and is silently ignored on a server where they are already set, which
+    includes any server whose LDAP was configured through the setup wizard. On an existing server,
+    use the System Properties page above.
+</p>
+
+<h3>Making one-to-one chat work in both directions</h3>
+
+<p>
+    The two directions of a private chat do not use the same transport, and the difference decides
+    what you have to switch on. A message <em>to</em> an operator is a directed GeoChat on the
+    multicast group. Their reply is not its mirror: ATAK looks the correspondent up in its contact
+    list, reads the address their beacon advertised, and opens a TCP connection straight to it.
+</p>
+
+<p>
+    That has two consequences, both handled by <em>Announce chatting users on the mesh</em>:
+</p>
+
+<ul>
+    <li><strong>ATAK will not open a private conversation with a UID it has never seen beacon.</strong>
+        A team conversation exists because the team does, which is why bridged rooms work with no
+        setup at all; a private conversation is with a person, and a person ATAK has never heard of
+        is not one. So users are announced as ATAK contacts &mdash; but only while a conversation is
+        live, and dropped once it goes quiet, so the radio carries traffic in proportion to
+        conversations rather than to the size of the server.</li>
+    <li><strong>The advertised address has to answer.</strong> The plugin listens on TCP 4242 on the
+        mesh interface, and advertises exactly that. Without it every reply is met with a connection
+        reset and the operator sees a message that appears to send and never arrives.</li>
+</ul>
+
+<p>
+    <strong>Announced users appear on operators' maps.</strong> There is no way around this: only
+    CoT "atoms" register as contacts, and every atom is plotted &mdash; a chat-typed event carrying
+    the same contact detail creates nothing at all. What works instead is the <em>Team</em> setting.
+    Put announced users on a team no operator uses, and each operator hides that team once in ATAK's
+    overlay manager: the markers disappear and the contacts, and the conversations, remain.
+</p>
+
+<p>
+    Beacons carry no position. An ATAK client with no GPS fix beacons the same thing, so it is a
+    shape the receiving client already handles, and no coordinates are invented for accounts that
+    have none.
+</p>
+
+<p>
+    One limit remains: two operators using the same callsign are one contact with two resources.
+    That is faithful, because GeoChat addresses by callsign and would deliver to both of them anyway.
+</p>
+
 <h2>Configuring from a file</h2>
 
 <p>
@@ -62,6 +196,7 @@
     &lt;behaviour protocol="auto" egressPerMinute="60" contactGraceSeconds="60"
                announceSeconds="60" uidPrefix="OPENFIRE" flowTag="Openfire-SAMessage"
                remarksSource="BAO.F.ATAK"/&gt;
+    &lt;roster sharing="true" group="ATAK Mesh" visibleTo="Ops,Field" directMessages="true"/&gt;
     &lt;defaults direction="BOTH" occupants="true"&gt;
       &lt;rule pattern="cyan-*" chatroom="Cyan"/&gt;
       &lt;rule pattern="mesh-*" chatroom="All Chat Rooms"/&gt;
