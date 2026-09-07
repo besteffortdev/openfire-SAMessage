@@ -72,16 +72,11 @@
             if (edited.chatroom.isEmpty()) {
                 errorMessage = "Choose an ATAK conversation for this room to follow.";
             } else {
-                RoomBinding previous = manager.getBindings().forRoom(roomJid);
                 manager.getBindings().save(edited);
-                // A changed conversation or a switch to hidden occupants leaves stale contacts in
-                // the room roster; clear them and let the next beacon re-announce the right set.
-                boolean rosterChanged = previous != null
-                    && (!previous.chatroom.equalsIgnoreCase(edited.chatroom)
-                        || previous.showMeshOccupants != edited.showMeshOccupants
-                        || previous.enabled != edited.enabled);
-                if (rosterChanged) manager.getPresenceBridge().withdrawAllFrom(roomJid);
-                if (edited.enabled) manager.getPresenceBridge().sendRosterTo(roomJid);
+                // Reconciles both ways against the saved binding, so a changed conversation or a
+                // switch to hidden occupants removes the contacts that no longer belong as well as
+                // adding the ones that now do. No need to compare against the previous binding.
+                manager.getPresenceBridge().syncRoom(roomJid);
                 successMessage = "Settings saved.";
             }
         }

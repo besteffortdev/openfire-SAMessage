@@ -21,9 +21,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * team. That is enough to maintain a live roster without transmitting anything, which matters on a
  * bandwidth-limited link: the bridge is a pure listener as far as presence is concerned.</p>
  *
- * <p>Expiry is driven by each event's own CoT {@code stale} time plus a grace period rather than a
- * fixed timeout, because clients choose their own beacon interval — a fixed timeout would evict
- * slow beaconers and keep dead fast ones.</p>
+ * <p>Expiry is driven by each event's own CoT stale <em>interval</em> plus a grace period rather
+ * than a fixed timeout, because clients choose their own beacon interval — a fixed timeout would
+ * evict slow beaconers and keep dead fast ones. The interval is measured from our clock on
+ * receipt, never from the sender's absolute stale timestamp; see {@link #staleIntervalOf}.</p>
  */
 public class MeshContactRegistry {
 
@@ -66,9 +67,7 @@ public class MeshContactRegistry {
         String role = attr(event, "__group", "role");
 
         long now = System.currentTimeMillis();
-        // A beacon with no stale time of its own still has to expire eventually; fall back to the
-        // grace period alone rather than treating it as valid forever.
-        long expiresAt = (event.staleTime > 0 ? event.staleTime : now) + graceMillis;
+        long expiresAt = now + staleIntervalOf(event) + graceMillis;
 
         boolean[] created = {false};
         String[] previous = new String[2];
@@ -101,6 +100,29 @@ public class MeshContactRegistry {
             notifyUpdated(contact, previous[0], previous[1]);
         }
         return contact;
+    }
+
+    /**
+     * How long the sender considers its own report valid, as a duration.
+     *
+     * <p>Deliberately a duration and not the event's absolute {@code stale} timestamp. Those
+     * timestamps are stamped by the <em>sender's</em> clock, and mesh devices routinely have no
+     * time source at all — measured live, a WinTAK client was 44 minutes behind the Openfire host,
+     * so every beacon it sent was already stale on arrival. Anchoring to the absolute value made
+     * each 3-second beacon re-create the contact and every sweep evict it again, flapping the
+     * occupant in and out of the room; a clock skewed the other way would have kept a dead contact
+     * in the roster forever. Taking only the interval keeps the client's intent — which is the part
+     * it actually knows — and measures it against our own clock, which we trust.</p>
+     *
+     * <p>Zero when the event carries no usable interval, leaving expiry to the grace period alone.
+     * That covers a missing stale time and also a sender whose start/stale are inverted or equal.
+     * Note that ATAK's interval can be very short: the observed client sends
+     * {@code stale = start + 3s}, matching its beacon rate, so the grace period is doing most of
+     * the work in practice and should not be trimmed to nothing.</p>
+     */
+    private static long staleIntervalOf(CotEvent event) {
+        if (event.startTime <= 0 || event.staleTime <= event.startTime) return 0L;
+        return event.staleTime - event.startTime;
     }
 
     /**

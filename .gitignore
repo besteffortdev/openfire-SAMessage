@@ -5,3 +5,6 @@ target/
 .classpath
 .project
 .settings/
+
+# Claude Code local settings (per-machine tool permissions), not project configuration.
+.claude/

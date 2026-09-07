@@ -59,11 +59,16 @@ public final class SAMessageProperties {
         intProp("plugin.samessage.chat.port", 17012, 1, 65535);
 
     /**
-     * Multicast TTL. 1 keeps traffic on the local segment, which is what ATAK uses and what a
-     * bridged L2 mesh needs. Raise it only if the mesh routes multicast between subnets.
+     * Multicast TTL, i.e. how many router hops a transmitted CoT message may cross. 8 allows for a
+     * mesh several radio hops deep that routes multicast between subnets, while still being far
+     * short of anything that would leak off the tactical network.
+     *
+     * <p>Not the same thing as the local segment: a TTL of 1 confines traffic to it, which is what
+     * a single bridged L2 mesh needs, but silently drops everything the moment a hop is routed.
+     * Lower it to 1 if this bridge and every ATAK client share one broadcast domain.</p>
      */
     public static final SystemProperty<Integer> TTL =
-        intProp("plugin.samessage.multicast.ttl", 1, 1, 255);
+        intProp("plugin.samessage.multicast.ttl", 8, 1, 255);
 
     /**
      * Whether our own transmissions loop back to this host. Off by default — the bridge is the
@@ -97,6 +102,19 @@ public final class SAMessageProperties {
      */
     public static final SystemProperty<String> REMARKS_SOURCE_PREFIX =
         stringProp("plugin.samessage.remarksSourcePrefix", "BAO.F.ATAK");
+
+    /**
+     * Subdomain the bridge registers as an XMPP component, giving mesh operators a routable address
+     * ({@code <cot uid>@<subdomain>.<xmpp domain>}) so they can be real MUC occupants rather than a
+     * client-side illusion.
+     *
+     * <p>Changing it changes every mesh contact's JID, so archived messages from before the change
+     * attribute to an address that no longer resolves. Change it only if something else already
+     * claims the subdomain — the symptom is a registration failure logged at startup and mesh
+     * operators missing from every room roster.</p>
+     */
+    public static final SystemProperty<String> MESH_SUBDOMAIN =
+        stringProp("plugin.samessage.meshSubdomain", "mesh");
 
     // ── behaviour ───────────────────────────────────────────────────────────────
 

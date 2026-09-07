@@ -44,7 +44,11 @@
             SAMessageProperties.CHAT_GROUP.setValue(
                 ParamUtils.getStringParameter(request, "chatGroup", "224.10.10.1").strip());
             SAMessageProperties.CHAT_PORT.setValue(ParamUtils.getIntParameter(request, "chatPort", 17012));
-            SAMessageProperties.TTL.setValue(ParamUtils.getIntParameter(request, "ttl", 1));
+            // Fall back to the property's own default rather than a literal, so the TTL declared
+            // in SAMessageProperties stays the single source of truth. A hardcoded copy here
+            // silently becomes the effective value whenever the field is blank or unparseable.
+            SAMessageProperties.TTL.setValue(
+                ParamUtils.getIntParameter(request, "ttl", SAMessageProperties.TTL.getDefaultValue()));
             SAMessageProperties.LOOPBACK.setValue(ParamUtils.getBooleanParameter(request, "loopback"));
             SAMessageProperties.PROTOCOL_VERSION.setValue(
                 ParamUtils.getStringParameter(request, "protocol", "auto"));

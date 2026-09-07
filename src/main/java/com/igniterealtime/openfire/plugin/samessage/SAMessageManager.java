@@ -86,17 +86,24 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.REMARKS_SOURCE_PREFIX.getValue(),
             SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue());
 
+        // Claims mesh.<domain> so mesh operators have a routable address, and clears out any
+        // occupants a previous incarnation left behind. Must happen before the listener is
+        // registered: MucEventBridge asks the injector whether a JID is ours on every room event.
+        injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue());
+
         presenceBridge = new MeshPresenceBridge(bindings, contacts, injector);
         contacts.addListener(presenceBridge);
 
-        mucListener = new MucEventBridge(bindings, defaults, egress, presenceBridge);
-        MUCEventDispatcher.addListener(mucListener);
-
+        // Created before the MUC listener, which hands it the roster work it must not do on
+        // Openfire's own MUC threads.
         scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "samessage-scheduler");
             t.setDaemon(true);
             return t;
         });
+
+        mucListener = new MucEventBridge(bindings, defaults, egress, presenceBridge, injector, scheduler);
+        MUCEventDispatcher.addListener(mucListener);
 
         if (SAMessageProperties.ENABLED.getValue()) {
             startTransport();
@@ -110,7 +117,16 @@ public class SAMessageManager implements CotListener {
     }
 
     public void stop() {
+        // The listener goes first so the withdrawals below do not re-enter it, and the injector is
+        // stopped before anything else can fail: a mesh occupant has no session, so one that is not
+        // explicitly withdrawn stays in its room until the server restarts, unreachable and
+        // unremovable. That cleanup is the one part of shutdown that cannot be deferred.
         if (mucListener != null) MUCEventDispatcher.removeListener(mucListener);
+        try {
+            injector.stop();
+        } catch (Exception e) {
+            Log.warn("could not withdraw mesh occupants from their rooms", e);
+        }
         stopTransport();
         if (scheduler != null) {
             scheduler.shutdownNow();
@@ -162,6 +178,9 @@ public class SAMessageManager implements CotListener {
      * a change of interface or multicast group takes effect without a plugin reload.
      */
     public synchronized void reconfigure() {
+        // Idempotent unless the subdomain itself changed, in which case it withdraws every occupant
+        // from the old domain before claiming the new one.
+        injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue());
         contacts.setGraceSeconds(SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue());
         loopGuard.configure(SAMessageProperties.UID_PREFIX.getValue(),
             SAMessageProperties.FLOW_TAG.getValue());
@@ -174,6 +193,7 @@ public class SAMessageManager implements CotListener {
 
         stopTransport();
         if (SAMessageProperties.ENABLED.getValue()) startTransport();
+        presenceBridge.syncAll();
     }
 
     // ── receive path ────────────────────────────────────────────────────────────

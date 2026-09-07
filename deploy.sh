@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# deploy.sh — build and push the SA Message plugin to the Openfire servers.
+# deploy.sh — build and push the SA Message plugin to the test server.
 #
-# Adapted from the sister Openfire-federation project's deploy script, which earned its current
-# shape the hard way. Two things it does that a naive script does not:
+# Targets ONE host: demo-xmpp (192.0.2.1), the only server with an interface on the ATAK mesh
+# segment and the only one this plugin is tested on. The fleet-wide loop the sister
+# Openfire-federation project uses was removed deliberately — pushing a mesh bridge to six servers
+# that have no mesh NIC only creates six more places for a stale build to hide.
+#
+# Two things this does that a naive script does not:
 #
 #   1. It never removes the old JAR first. The old rm -> wait -> copy dance regularly fell BETWEEN
 #      PluginMonitor scans, which extracts the new JAR but never unloads the plugin — so the old
@@ -15,29 +19,21 @@
 #   2. It VERIFIES the reload by looking for a fresh plugin-start line in the container log, and
 #      force-touches the JAR once if the monitor missed it anyway.
 #
-# NOTE: this plugin ships DISABLED. Deploying it to every server is inert — only the server with an
-# interface on the mesh should be switched on, from Group Chat -> ATAK Bridge in the admin console.
+# NOTE: this plugin ships DISABLED. Switch it on from Group Chat -> ATAK Bridge in the admin
+# console, and set the interface to ens35 (the container runs with network_mode: host, so there is
+# no eth0 — see the compose file on the server).
 #
 # Usage:
 #   chmod +x deploy.sh
 #   echo 'mypassword' > .ssh_pass && chmod 600 .ssh_pass
-#   ./deploy.sh                       # build + deploy to every server
-#   ./deploy.sh --no-build            # redeploy the existing JAR
-#   ./deploy.sh --only 192.0.2.1 # just one host (substring match against the SSH target)
+#   ./deploy.sh                # build + deploy
+#   ./deploy.sh --no-build     # redeploy the JAR already in target/
 
 set -euo pipefail
 
 # ── Configuration ──────────────────────────────────────────────────────────────
-# Each entry is  ssh-target:docker-container
-SERVERS=(
-    "deploy-user@192.0.2.1:xmpp"
-    "deploy-user@192.0.2.2:xmpp"
-    "deploy-user@192.0.2.3:xmpp"
-    "deploy-user@192.0.2.4:xmpp"
-    "deploy-user@192.0.2.5:xmpp"
-    "deploy-user@192.0.2.6:xmpp"
-    "deploy-user@192.0.2.7:xmpp"
-)
+SSH_TARGET="deploy-user@192.0.2.1"
+CONTAINER="xmpp"
 
 # File containing the SSH password (chmod 600). Leave empty to use keys / interactive auth.
 SSH_PASS_FILE="${SSH_PASS_FILE:-.ssh_pass}"
@@ -53,22 +49,18 @@ START_MARKER="SAMessageBridge started"
 # Seconds to wait per attempt for that line. A clean unload+extract+load takes ~10-25s.
 VERIFY_WAIT=45
 OPENFIRE_LOG="/var/log/openfire/openfire.log"      # lives INSIDE the container, not on the host
+
+# Bytes per piece when shipping the JAR. See ship_jar() for why this is not one scp.
+CHUNK_BYTES=32768
 # ───────────────────────────────────────────────────────────────────────────────
 
 BUILD=1
-ONLY=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-build) BUILD=0; shift ;;
-        --only)     ONLY="${2:-}"; shift 2 ;;
         *)          echo "Unknown option: $1"; exit 2 ;;
     esac
 done
-
-if [[ ${#SERVERS[@]} -eq 0 ]]; then
-    echo "ERROR: No servers configured. Edit the SERVERS array in deploy.sh."
-    exit 1
-fi
 
 SSH_PREFIX=""
 if [[ -n "$SSH_PASS_FILE" && -f "$SSH_PASS_FILE" ]]; then
@@ -79,8 +71,10 @@ if [[ -n "$SSH_PASS_FILE" && -f "$SSH_PASS_FILE" ]]; then
     fi
     SSH_PREFIX="sshpass -f $(printf '%q' "$SSH_PASS_FILE")"
     echo "==> Using password file: $SSH_PASS_FILE"
+    SUDO_PASS_SRC="$SSH_PASS_FILE"
 else
     echo "==> No password file found — using SSH keys / interactive auth"
+    SUDO_PASS_SRC=/dev/null
 fi
 
 if [[ $BUILD -eq 1 ]]; then
@@ -92,21 +86,75 @@ if [[ ! -f "$JAR" ]]; then
     echo "ERROR: Plugin archive not found at ${JAR}. Run mvn package first."
     exit 1
 fi
-echo "==> Using JAR: $JAR ($(du -h "$JAR" | cut -f1))"
+echo "==> Using JAR: $JAR ($(du -h "$JAR" | cut -f1), version $(unzip -p "$JAR" plugin.xml \
+    | sed -n 's#.*<version>\(.*\)</version>.*#\1#p'))"
 
 SSH_OPTS=(-o StrictHostKeyChecking=no -o ConnectTimeout=10)
 
-if [[ -n "$SSH_PASS_FILE" && -f "$SSH_PASS_FILE" ]]; then
-    SUDO_PASS_SRC="$SSH_PASS_FILE"
-else
-    SUDO_PASS_SRC=/dev/null
-fi
+# Ships the JAR to /tmp on the server, in pieces, and verifies it by checksum.
+#
+# This is NOT premature caution. A single scp of the ~120 KB JAR to 192.0.2.1 hangs partway
+# and never finishes, while the same file to 192.0.2.2/192.0.2.3 succeeds and a DOWNLOAD from
+# 192.0.2.1 succeeds. The path is asymmetric: this controller (198.51.100.31) reaches
+# 192.0.2.1 through the router at 198.51.100.17, but that host also has ens35 on
+# 198.51.100.33 — the controller's own subnet — so its replies go straight back and never traverse
+# the router. Something in that one-sided path (a stateful firewall seeing only half a flow is the
+# best fit) kills sustained transfers; rate-limiting with `scp -l` does not help, and the transfer
+# dies at a different offset each time. Small transfers finish before it bites, so chunking works
+# where one large copy does not.
+#
+# The real fix belongs in the network, not here. If the routing is ever made symmetric, delete this
+# and use a plain scp — the checksum check below will tell you honestly whether it worked.
+ship_jar() {
+    local staging="$1"
+    local want
+    want=$(md5sum "$JAR" | cut -d' ' -f1)
+
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    # shellcheck disable=SC2064  # expand tmpdir now, on purpose
+    trap "rm -rf '$tmpdir'" RETURN
+    split -b "$CHUNK_BYTES" "$JAR" "$tmpdir/part."
+
+    local total
+    total=$(find "$tmpdir" -name 'part.*' | wc -l)
+    echo "    Shipping in ${total} piece(s) (see ship_jar() for why this is not one scp)…"
+
+    $SSH_PREFIX ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -rf '$staging' && mkdir -p '$staging'"
+
+    local part n=0
+    for part in "$tmpdir"/part.*; do
+        n=$((n+1))
+        local attempt=0
+        until $SSH_PREFIX scp -q "${SSH_OPTS[@]}" "$part" "${SSH_TARGET}:${staging}/"; do
+            attempt=$((attempt+1))
+            if [[ $attempt -ge 3 ]]; then
+                echo "    ERROR: piece ${n}/${total} failed after 3 attempts."
+                return 1
+            fi
+            echo "    piece ${n}/${total} failed, retrying (${attempt}/3)…"
+        done
+    done
+
+    # Reassemble and prove it byte for byte. A truncated JAR would otherwise be swapped in and
+    # fail at class-load time, long after this script had reported success.
+    local got
+    got=$($SSH_PREFIX ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
+        cat '${staging}'/part.* > '${staging}/${PLUGIN_NAME}.jar' &&
+        md5sum '${staging}/${PLUGIN_NAME}.jar' | cut -d' ' -f1")
+
+    if [[ "$got" != "$want" ]]; then
+        echo "    ERROR: checksum mismatch after reassembly (want ${want}, got ${got})."
+        return 1
+    fi
+    echo "    Transfer verified (md5 ${want})."
+}
 
 # Polls inside the container (so every timestamp shares its clock) until the plugin logs a start
-# line newer than $3, the pre-deploy container time. If the first wait expires, touches the JAR —
+# line newer than $1, the pre-deploy container time. If the first wait expires, touches the JAR —
 # jar newer than the extracted dir makes PluginMonitor do a proper unload+reload — and waits again.
 verify_reload() {
-    local ssh_target="$1" container="$2" deploy_ts="$3"
+    local deploy_ts="$1"
     local remote="
         started_after() {
             last=\$(grep -a '${START_MARKER}' '${OPENFIRE_LOG}' 2>/dev/null | tail -1 \
@@ -128,67 +176,51 @@ verify_reload() {
         echo '    ERROR: plugin did NOT reload — check ${OPENFIRE_LOG} in the container.'
         exit 1
     "
-    $SSH_PREFIX ssh "${SSH_OPTS[@]}" "$ssh_target" \
-        "docker exec '$container' sh -c $(printf '%q' "$remote")"
+    $SSH_PREFIX ssh "${SSH_OPTS[@]}" "$SSH_TARGET" \
+        "docker exec '$CONTAINER' sh -c $(printf '%q' "$remote")"
 }
 
-FAILED=()
-DEPLOYED=0
+echo ""
+echo "──> Deploying to ${SSH_TARGET} (container: ${CONTAINER})"
 
-for entry in "${SERVERS[@]}"; do
-    SSH_TARGET="${entry%%:*}"
-    CONTAINER="${entry##*:}"
-
-    if [[ -n "$ONLY" && "$SSH_TARGET" != *"$ONLY"* ]]; then
-        continue
+# Docker group membership is lost when a VM is rebuilt from the template; usermod takes effect
+# at the next SSH login, i.e. in time for the docker commands below.
+$SSH_PREFIX ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
+    set -e
+    if ! id -nG | grep -qw docker; then
+        sudo -S -p '' usermod -aG docker \"\$(whoami)\"
+        echo '    Added user to docker group.'
     fi
+" < "$SUDO_PASS_SRC"
 
+STAGING="/tmp/${PLUGIN_NAME}-deploy"
+ship_jar "$STAGING"
+
+# Note the container clock BEFORE the jar lands — any start stamped after this is the new jar.
+DEPLOY_TS=$($SSH_PREFIX ssh "${SSH_OPTS[@]}" "$SSH_TARGET" \
+    "docker exec '$CONTAINER' date +%Y%m%d%H%M%S")
+
+$SSH_PREFIX ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
+    set -e
+    docker cp '${STAGING}/${PLUGIN_NAME}.jar' \
+              '${CONTAINER}:${OPENFIRE_PLUGIN_DIR}/.${PLUGIN_NAME}.jar.tmp'
+    docker exec '$CONTAINER' mv -f \
+        '${OPENFIRE_PLUGIN_DIR}/.${PLUGIN_NAME}.jar.tmp' \
+        '${OPENFIRE_PLUGIN_DIR}/${PLUGIN_NAME}.jar'
+    rm -rf '${STAGING}'
+    echo '    New JAR swapped in — waiting for Openfire to reload the plugin…'
+"
+
+if ! verify_reload "$DEPLOY_TS"; then
     echo ""
-    echo "──> Deploying to ${SSH_TARGET} (container: ${CONTAINER})"
-
-    # Docker group membership is lost when a VM is rebuilt from the template; usermod takes effect
-    # at the next SSH login, i.e. in time for the docker commands below.
-    $SSH_PREFIX ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
-        set -e
-        if ! id -nG | grep -qw docker; then
-            sudo -S -p '' usermod -aG docker \"\$(whoami)\"
-            echo '    Added user to docker group.'
-        fi
-    " < "$SUDO_PASS_SRC"
-
-    # Note the container clock BEFORE the jar lands — any start stamped after this is the new jar.
-    DEPLOY_TS=$($SSH_PREFIX ssh "${SSH_OPTS[@]}" "$SSH_TARGET" \
-        "docker exec '$CONTAINER' date +%Y%m%d%H%M%S")
-
-    $SSH_PREFIX scp -q "${SSH_OPTS[@]}" "$JAR" "${SSH_TARGET}:/tmp/${PLUGIN_NAME}.jar"
-
-    $SSH_PREFIX ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
-        set -e
-        docker cp '/tmp/${PLUGIN_NAME}.jar' \
-                  '${CONTAINER}:${OPENFIRE_PLUGIN_DIR}/.${PLUGIN_NAME}.jar.tmp'
-        docker exec '$CONTAINER' mv -f \
-            '${OPENFIRE_PLUGIN_DIR}/.${PLUGIN_NAME}.jar.tmp' \
-            '${OPENFIRE_PLUGIN_DIR}/${PLUGIN_NAME}.jar'
-        rm -f '/tmp/${PLUGIN_NAME}.jar'
-        echo '    New JAR swapped in — waiting for Openfire to reload the plugin…'
-    "
-
-    if ! verify_reload "$SSH_TARGET" "$CONTAINER" "$DEPLOY_TS"; then
-        FAILED+=("$SSH_TARGET")
-    fi
-    DEPLOYED=$((DEPLOYED+1))
-done
+    echo "==> WARNING: plugin reload NOT confirmed on ${SSH_TARGET}."
+    echo "    Check ${OPENFIRE_LOG} inside the ${CONTAINER} container."
+    exit 1
+fi
 
 echo ""
-if [[ $DEPLOYED -eq 0 ]]; then
-    echo "==> Nothing deployed — no server matched '--only ${ONLY}'."
-    exit 1
-fi
-if [[ ${#FAILED[@]} -gt 0 ]]; then
-    echo "==> WARNING: plugin reload NOT confirmed on: ${FAILED[*]}"
-    echo "    Check ${OPENFIRE_LOG} inside those containers."
-    exit 1
-fi
-echo "==> Done. ${DEPLOYED} server(s) updated (reload verified)."
-echo "    The bridge ships disabled: switch it on from Group Chat → ATAK Bridge in the"
-echo "    admin console, on the mesh-connected server only."
+echo "==> Done. ${SSH_TARGET} updated (reload verified)."
+echo "    Running version:"
+$SSH_PREFIX ssh "${SSH_OPTS[@]}" "$SSH_TARGET" \
+    "docker exec '$CONTAINER' grep -o '<version>[^<]*</version>' \
+        '${OPENFIRE_PLUGIN_DIR}/${PLUGIN_NAME}/plugin.xml' | sed 's/^/      /'"

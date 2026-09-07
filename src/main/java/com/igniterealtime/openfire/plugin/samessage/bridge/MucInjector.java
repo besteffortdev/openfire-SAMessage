@@ -1,67 +1,312 @@
 package com.igniterealtime.openfire.plugin.samessage.bridge;
 
 import org.dom4j.Element;
-import org.jivesoftware.openfire.RoutingTable;
 import org.jivesoftware.openfire.XMPPServer;
-import org.jivesoftware.openfire.muc.MUCEventDispatcher;
 import org.jivesoftware.openfire.muc.MUCOccupant;
 import org.jivesoftware.openfire.muc.MUCRoom;
 import org.jivesoftware.openfire.muc.MultiUserChatService;
-import org.jivesoftware.openfire.session.ClientSession;
+import org.jivesoftware.openfire.user.UserNotFoundException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.xmpp.packet.JID;
 import org.xmpp.packet.Message;
-import org.xmpp.packet.Packet;
 import org.xmpp.packet.Presence;
 
+import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Locale;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 /**
- * Puts mesh traffic into MUC rooms as if it came from an occupant who is really there.
+ * Puts mesh operators into MUC rooms as genuine occupants, and their GeoChat into those rooms as
+ * genuine messages.
  *
- * <p>ATAK operators have no XMPP account, so they are represented as <em>virtual occupants</em>:
- * presence and messages are delivered straight to each real occupant's session, addressed
- * {@code room@service/callsign}. To a client this is indistinguishable from a genuine participant.
- * </p>
+ * <h2>Real occupants, not a client-side illusion</h2>
+ * An earlier version of this class fabricated presence and messages and wrote them directly to each
+ * connected client's session, bypassing the room entirely. Clients drew an occupant, but the server
+ * had none: {@code room.getOccupants()} never contained a mesh contact, so nothing that reads
+ * server-side room state could see one. The sister federation plugin propagates a room's roster by
+ * iterating that collection, which is why ATAK operators never reached federated servers. Room
+ * history, conversation logging and MAM all had to be driven by hand for the same reason, and each
+ * of those hand-driven calls was a separate thing to get wrong.
  *
- * <h2>Why delivery is done this way</h2>
- * This mirrors the approach proven in the sister federation plugin, and each step is there for a
- * reason learned the hard way:
- * <ul>
- *   <li>Delivery goes directly to occupant sessions, bypassing {@link MUCRoom}'s own broadcast
- *       path, because that path rejects messages from a JID that is not a real occupant.</li>
- *   <li>Because it bypasses that path, nothing else fills the room's history — so the message is
- *       written to {@link MUCRoom#getRoomHistory()} explicitly, which is what feeds the
- *       replay-on-join every XEP-0045 client asks for.</li>
- *   <li>And a MAM archiver (the Monitoring plugin) captures messages from a
- *       {@code MUCEventListener}, which Openfire fires only from that same bypassed path. Without
- *       the explicit {@link MUCEventDispatcher#messageReceived} call below, mesh messages are
- *       invisible to MAM — so a client that reconnects and catches up via MAM sees nothing,
- *       even though room history has them.</li>
- * </ul>
+ * <p>Now a mesh contact joins for real, from a routable JID owned by {@link MeshComponent}, and
+ * Openfire does the rest: roster, history, logging, MAM, {@code MUCEventDispatcher}, nickname
+ * changes with the XEP-0045 self-presence, and federation. All the hand-rolled bookkeeping this
+ * class used to carry is gone because the room now performs it natively.</p>
+ *
+ * <h2>Why stanzas are routed rather than {@code MUCRoom.joinRoom()} called</h2>
+ * Calling the room API directly would produce a real occupant too, but it would produce it
+ * <em>invisibly</em>: a live join reaches the federation plugin through its {@code PacketInterceptor},
+ * which only ever sees stanzas that pass through the router on the incoming path. Routing an
+ * ordinary XEP-0045 join presence satisfies both readers at once — MUC turns it into an occupant,
+ * and every interceptor sees it go by. It also keeps this plugin off Openfire's internal MUC API,
+ * which is worth something: the occupant type was renamed between the version this builds against
+ * and the version it runs on, while the stanza has not changed since 2002.
+ *
+ * <h2>No state is tracked here</h2>
+ * Whether a contact is in a room, and under what nickname, is asked of the room every time. Openfire
+ * routes component traffic on the calling thread — there is no queue between
+ * {@code PacketRouter.route} and the MUC service — so a join is complete by the time the routing
+ * call returns and can be confirmed immediately. A private map of "who we think we joined" would
+ * only be a second source of truth to drift.
  */
 public class MucInjector {
 
     private static final Logger Log = LoggerFactory.getLogger(MucInjector.class);
 
+    private static final String NS_MUC = "http://jabber.org/protocol/muc";
+
+    private volatile MeshComponent component;
+
+    // ── lifecycle ───────────────────────────────────────────────────────────────
+
     /**
-     * Domain part of the synthetic bare JID stood up for a mesh contact. Prefixed onto the XMPP
-     * domain so archived messages attribute to something that is obviously not a real account and
-     * cannot collide with one.
+     * Claims the mesh domain and clears out any occupants left behind by a previous incarnation.
+     *
+     * <p>That sweep matters more than it looks. A mesh occupant has no client session, so nothing
+     * detects its "disconnection": if the plugin is unloaded or the server killed without leaving
+     * the rooms first, the occupants persist and no amount of restarting the plugin removes them.
+     * Registering first and sweeping second is deliberate — a leave sent before the domain is ours
+     * would have the room replying into a domain with no route.</p>
      */
-    private static final String MESH_DOMAIN_PREFIX = "mesh.";
+    public synchronized void start(String subdomain) {
+        if (component != null && component.subdomain().equals(subdomain) && component.isRegistered()) {
+            return;
+        }
+        stop();
+        MeshComponent registering = new MeshComponent(subdomain);
+        if (!registering.register()) return;
+        component = registering;
+
+        int swept = withdrawEverywhere();
+        if (swept > 0) {
+            Log.info("removed {} mesh occupant(s) left over from a previous run", swept);
+        }
+    }
+
+    /** Leaves every room before giving up the domain, so no ghost occupants are left behind. */
+    public synchronized void stop() {
+        if (component == null) return;
+        try {
+            withdrawEverywhere();
+        } catch (Exception e) {
+            Log.warn("could not withdraw every mesh occupant on shutdown", e);
+        }
+        component.unregister();
+        component = null;
+    }
+
+    /** Null until {@link #start} has claimed the domain; callers must tolerate that. */
+    public MeshComponent component() {
+        return component;
+    }
+
+    /** Whether a JID belongs to a mesh contact. False when the component is not registered. */
+    public boolean isMeshJid(JID jid) {
+        MeshComponent c = component;
+        return c != null && c.isMeshJid(jid);
+    }
+
+    // ── occupancy ───────────────────────────────────────────────────────────────
+
+    /**
+     * Announces a mesh contact in a room: joins if absent, renames if the callsign changed, and
+     * refreshes the status line otherwise. One method rather than three because MUC makes no
+     * distinction — all three are an available presence to {@code room@service/nickname}, and which
+     * one it means depends only on what the room already knows.
+     *
+     * @param nickname the operator's callsign; disambiguated if another occupant already holds it
+     * @param status   free text shown by clients that display it, or null
+     * @return true if the contact is an occupant of the room when this returns
+     */
+    public boolean announce(String roomJid, String contactUid, String nickname, String status) {
+        MeshComponent c = component;
+        if (c == null || nickname == null || nickname.isBlank()) return false;
+
+        MUCRoom room = findRoom(roomJid);
+        if (room == null) return false;
+
+        JID occupantJid = c.jidFor(contactUid);
+        MUCOccupant current = room.getOccupantByFullJID(occupantJid);
+        String wanted = availableNickname(room, nickname, occupantJid);
+
+        if (current != null && wanted.equals(current.getNickname())) {
+            // Already here under the right name. Re-sending presence would broadcast a pointless
+            // update to every occupant, so only do it when there is a status to refresh.
+            if (status == null || status.isBlank()) return true;
+        }
+
+        Presence presence = new Presence();
+        presence.setFrom(occupantJid);
+        presence.setTo(new JID(room.getJID().getNode(), room.getJID().getDomain(), wanted));
+        if (status != null && !status.isBlank()) presence.setStatus(status);
+
+        if (current == null) {
+            // A join, and the only place the MUC payload belongs. maxchars=0 suppresses the
+            // history replay: the room would otherwise deliver its whole backlog to an address
+            // that discards it, once per contact per room, on every plugin reload.
+            Element x = presence.getElement().addElement("x", NS_MUC);
+            x.addElement("history").addAttribute("maxchars", "0");
+        }
+
+        XMPPServer.getInstance().getPacketRouter().route(presence);
+
+        MUCOccupant joined = room.getOccupantByFullJID(occupantJid);
+        if (joined == null) {
+            // MUC refused it. The reason came back as an error presence to the component, which
+            // logs it with the condition — repeating a guess here would only add noise.
+            Log.debug("{} was not admitted to {}", nickname, roomJid);
+            return false;
+        }
+        if (current == null) {
+            Log.info("mesh contact {} joined {}", joined.getNickname(), roomJid);
+        }
+        return true;
+    }
+
+    /** Withdraws one mesh contact from one room. Silent when they are not in it. */
+    public void leave(String roomJid, String contactUid) {
+        MeshComponent c = component;
+        if (c == null) return;
+
+        MUCRoom room = findRoom(roomJid);
+        if (room == null) return;
+
+        MUCOccupant occupant = room.getOccupantByFullJID(c.jidFor(contactUid));
+        if (occupant == null) return;
+        sendLeave(room, occupant);
+        Log.info("mesh contact {} left {}", occupant.getNickname(), roomJid);
+    }
+
+    /** Withdraws every mesh contact from one room — used when a binding is disabled or removed. */
+    public int withdrawFrom(String roomJid) {
+        MUCRoom room = findRoom(roomJid);
+        return room == null ? 0 : withdrawFrom(room);
+    }
+
+    /**
+     * Withdraws the mesh occupants of a room whose contact is not in the given set — the half of
+     * reconciling a roster that adding contacts cannot do.
+     *
+     * <p>Membership is decided on the JID node rather than by remembering who was put where,
+     * which makes it work on occupants this process never joined: a room whose binding was
+     * re-pointed at a different team, or one still holding contacts from a previous run.</p>
+     */
+    public int retainOnly(String roomJid, Collection<String> contactUids) {
+        MUCRoom room = findRoom(roomJid);
+        if (room == null) return 0;
+
+        Set<String> keep = new HashSet<>();
+        for (String uid : contactUids) {
+            keep.add(MeshComponent.nodeFor(uid));
+        }
+
+        int removed = 0;
+        for (MUCOccupant occupant : meshOccupantsOf(room)) {
+            if (keep.contains(occupant.getUserAddress().getNode())) continue;
+            sendLeave(room, occupant);
+            removed++;
+        }
+        return removed;
+    }
+
+    private int withdrawFrom(MUCRoom room) {
+        int count = 0;
+        for (MUCOccupant occupant : meshOccupantsOf(room)) {
+            sendLeave(room, occupant);
+            count++;
+        }
+        return count;
+    }
+
+    /**
+     * Withdraws every mesh contact from every room on the server.
+     *
+     * <p>Scoped to what is actually in the rooms rather than to the plugin's bindings on purpose:
+     * a room whose binding was deleted while contacts were in it, or a contact left behind by a
+     * previous run, is exactly what needs clearing and is exactly what a binding-driven sweep
+     * would miss.</p>
+     */
+    public int withdrawEverywhere() {
+        int count = 0;
+        for (MultiUserChatService service : services()) {
+            for (MUCRoom room : service.getActiveChatRooms()) {
+                count += withdrawFrom(room);
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Withdraws the mesh contacts from a room that has no real occupants left, when the room would
+     * otherwise not survive being empty.
+     *
+     * <p>Openfire destroys a non-persistent room when its last occupant leaves. Mesh contacts never
+     * leave of their own accord, so without this a bridged temporary room would be held open
+     * forever by occupants nobody can see or talk to.</p>
+     */
+    public void releaseIfDeserted(String roomJid) {
+        MUCRoom room = findRoom(roomJid);
+        if (room == null || room.isPersistent()) return;
+
+        List<MUCOccupant> mesh = meshOccupantsOf(room);
+        if (mesh.isEmpty() || mesh.size() != room.getOccupantsCount()) return;
+
+        Log.debug("{} has only mesh occupants left and is not persistent; releasing it", roomJid);
+        withdrawFrom(room);
+    }
+
+    // ── messages ────────────────────────────────────────────────────────────────
+
+    /**
+     * Delivers a groupchat message into a room from a mesh contact, joining them first if the
+     * message is the first thing heard from them.
+     *
+     * <p>Nothing is archived, logged or dispatched here: the message goes to the room, so the room
+     * does all of that itself, exactly as it does for any other occupant.</p>
+     *
+     * @return true if the room accepted the message
+     */
+    public boolean injectMessage(String roomJid, String nickname, String contactUid, String body) {
+        MeshComponent c = component;
+        if (c == null || body == null || body.isBlank()) return false;
+
+        MUCRoom room = findRoom(roomJid);
+        if (room == null) {
+            Log.warn("cannot inject into {}: no such room on this server", roomJid);
+            return false;
+        }
+        // Chat can be the first thing heard from a contact on a lossy link, so the join is part of
+        // the send rather than something the caller has to remember.
+        if (!announce(roomJid, contactUid, nickname, null)) {
+            Log.warn("dropping a message from {} in {}: they could not be admitted to the room",
+                nickname, roomJid);
+            return false;
+        }
+
+        Message message = new Message();
+        message.setFrom(c.jidFor(contactUid));
+        message.setTo(room.getJID());
+        message.setType(Message.Type.groupchat);
+        message.setBody(body);
+        XMPPServer.getInstance().getPacketRouter().route(message);
+
+        Log.debug("relayed a mesh message from {} into {}", nickname, roomJid);
+        return true;
+    }
+
+    // ── helpers ─────────────────────────────────────────────────────────────────
 
     /** Finds a room by bare JID across every MUC service on this server, or null. */
     public MUCRoom findRoom(String roomJid) {
         if (roomJid == null || roomJid.isBlank()) return null;
         try {
             JID jid = new JID(roomJid);
-            for (MultiUserChatService svc :
-                XMPPServer.getInstance().getMultiUserChatManager().getMultiUserChatServices()) {
-                if (svc.getServiceDomain().equals(jid.getDomain())) {
-                    return svc.getChatRoom(jid.getNode());
+            for (MultiUserChatService service : services()) {
+                if (service.getServiceDomain().equals(jid.getDomain())) {
+                    return service.getChatRoom(jid.getNode());
                 }
             }
         } catch (Exception e) {
@@ -70,139 +315,52 @@ public class MucInjector {
         return null;
     }
 
-    /**
-     * Delivers a groupchat message into a room from a virtual occupant.
-     *
-     * @param nickname   the mesh operator's callsign, used as the occupant nickname
-     * @param contactUid their CoT UID, used to build a stable synthetic sender JID for the archive
-     * @return true if the message reached the room (even with nobody currently in it — it is still
-     *         archived, so it will be there on the next join)
-     */
-    public boolean injectMessage(String roomJid, String nickname, String contactUid, String body) {
-        MUCRoom room = findRoom(roomJid);
-        if (room == null) {
-            Log.warn("cannot inject into {}: no such room on this server", roomJid);
-            return false;
-        }
-        if (nickname == null || nickname.isBlank() || body == null) return false;
-
-        JID roomJID = room.getJID();
-        String virtualFrom = roomJID.toBareJID() + "/" + nickname;
-        JID senderJid = syntheticJid(contactUid == null ? nickname : contactUid);
-
-        // Archive first and unconditionally: a room that is momentarily empty must not lose the
-        // message, and history is what an arriving client asks for.
-        archive(room, virtualFrom, body, nickname, senderJid);
-
-        Collection<MUCOccupant> occupants = room.getOccupants();
-        for (MUCOccupant occupant : occupants) {
-            Message delivery = new Message();
-            delivery.setFrom(virtualFrom);
-            delivery.setTo(occupant.getUserAddress());
-            delivery.setType(Message.Type.groupchat);
-            delivery.setBody(body);
-            directDeliver(delivery);
-        }
-        Log.debug("injected mesh message from {} into {} ({} occupant(s))", nickname, roomJid, occupants.size());
-        return true;
-    }
-
-    /**
-     * Writes a message into the room's history so it survives an empty room and a client
-     * reconnect. See the class javadoc for why all three calls are needed.
-     */
-    private void archive(MUCRoom room, String virtualFrom, String body, String nickname, JID senderJid) {
-        try {
-            Message archived = new Message();
-            archived.setFrom(virtualFrom);
-            archived.setTo(room.getJID());
-            archived.setType(Message.Type.groupchat);
-            archived.setBody(body);
-
-            // Classic XEP-0045 replay-on-join. The room's own HistoryStrategy decides how much to
-            // keep, exactly as it would for a real occupant's message.
-            room.getRoomHistory().addMessage(archived);
-
-            if (room.isLogEnabled()) {
-                room.getMUCService().logConversation(room, archived, senderJid);
-            }
-
-            // The MAM hook. Openfire fires this only from MUCRoom's native broadcast path, which
-            // the direct delivery above deliberately bypasses — so it has to be fired by hand or
-            // no MAM archiver ever learns the message existed.
-            MUCEventDispatcher.messageReceived(room.getJID(), senderJid, nickname, archived);
-        } catch (Exception e) {
-            Log.warn("could not archive mesh message into {}: {}", room.getJID(), e.getMessage());
-        }
-    }
-
-    /**
-     * Announces a mesh contact joining or leaving a room, so they appear in the occupant list.
-     *
-     * @param available false to send an unavailable presence (the contact went stale)
-     */
-    public void injectPresence(String roomJid, String nickname, String contactUid,
-                               boolean available, String status) {
-        MUCRoom room = findRoom(roomJid);
-        if (room == null || nickname == null || nickname.isBlank()) return;
-
-        String virtualFrom = room.getJID().toBareJID() + "/" + nickname;
-        JID senderJid = syntheticJid(contactUid == null ? nickname : contactUid);
-
+    private List<MUCOccupant> meshOccupantsOf(MUCRoom room) {
+        MeshComponent c = component;
+        List<MUCOccupant> mesh = new ArrayList<>();
+        if (c == null) return mesh;
         for (MUCOccupant occupant : room.getOccupants()) {
-            Presence presence = new Presence();
-            presence.setFrom(virtualFrom);
-            presence.setTo(occupant.getUserAddress());
-            if (!available) presence.setType(Presence.Type.unavailable);
-            if (available && status != null && !status.isBlank()) presence.setStatus(status);
-
-            Element x = presence.getElement().addElement("x", "http://jabber.org/protocol/muc#user");
-            Element item = x.addElement("item");
-            item.addAttribute("affiliation", "none");
-            item.addAttribute("role", available ? "participant" : "none");
-            // Advertising the synthetic JID makes it plain in any client that shows real JIDs that
-            // this occupant is a mesh contact rather than an account on the server.
-            item.addAttribute("jid", senderJid.toString());
-
-            directDeliver(presence);
+            if (c.isMeshJid(occupant.getUserAddress())) mesh.add(occupant);
         }
+        return mesh;
+    }
+
+    private static void sendLeave(MUCRoom room, MUCOccupant occupant) {
+        Presence leave = new Presence(Presence.Type.unavailable);
+        leave.setFrom(occupant.getUserAddress());
+        leave.setTo(new JID(room.getJID().getNode(), room.getJID().getDomain(), occupant.getNickname()));
+        XMPPServer.getInstance().getPacketRouter().route(leave);
     }
 
     /**
-     * Delivers straight to the recipient's session when there is one, falling back to normal
-     * routing. The direct path is what lets a non-occupant JID address the room's members at all.
-     */
-    private void directDeliver(Packet packet) {
-        JID to = packet.getTo();
-        if (to != null && to.getResource() != null) {
-            RoutingTable routingTable = XMPPServer.getInstance().getRoutingTable();
-            ClientSession session = routingTable.getClientRoute(to);
-            if (session != null) {
-                try {
-                    session.process(packet);
-                    return;
-                } catch (Exception e) {
-                    Log.warn("direct delivery to {} failed: {}", to, e.getMessage());
-                }
-            }
-        }
-        XMPPServer.getInstance().getPacketRouter().route(packet);
-    }
-
-    /**
-     * A stable, obviously-synthetic bare JID for a mesh contact, used as the "sender" in archived
-     * messages where a real account JID would normally go.
+     * The callsign, or a disambiguated form of it if a different occupant already holds it.
      *
-     * <p>CoT UIDs are mostly JID-safe already (ANDROID-… identifiers, UUIDs, WinTAK machine SIDs),
-     * but nothing guarantees it, so anything outside a conservative safe set is replaced rather
-     * than risking an {@link IllegalArgumentException} from JID construction on a receive thread.</p>
+     * <p>Callsigns are chosen by operators and are not unique — two clients configured "BLAZER" on
+     * the same net is an ordinary situation, not an error. MUC would refuse the second join with a
+     * conflict, and that contact would simply never appear, so the collision is resolved here
+     * instead. The suffix comes from the CoT UID, which makes it stable: the same contact keeps the
+     * same disambiguated name across reloads rather than shuffling between them.</p>
      */
-    static JID syntheticJid(String contactUid) {
-        String node = contactUid == null ? "unknown" : contactUid.toLowerCase(Locale.ROOT)
-            .replaceAll("[^a-z0-9._-]", "-");
-        if (node.isBlank()) node = "unknown";
-        if (node.length() > 60) node = node.substring(0, 60);
-        String domain = MESH_DOMAIN_PREFIX + XMPPServer.getInstance().getServerInfo().getXMPPDomain();
-        return new JID(node, domain, null);
+    static String availableNickname(MUCRoom room, String desired, JID occupantJid) {
+        if (!room.hasOccupant(desired)) return desired;
+        try {
+            for (MUCOccupant holder : room.getOccupantsByNickname(desired)) {
+                if (occupantJid.equals(holder.getUserAddress())) return desired;   // already ours
+            }
+        } catch (UserNotFoundException free) {
+            return desired;
+        }
+        return disambiguate(desired, occupantJid.getNode());
+    }
+
+    static String disambiguate(String nickname, String node) {
+        String tail = node == null || node.isBlank() ? "mesh"
+            : node.substring(Math.max(0, node.length() - 4));
+        return nickname + "-" + tail;
+    }
+
+    private static List<MultiUserChatService> services() {
+        return new ArrayList<>(
+            XMPPServer.getInstance().getMultiUserChatManager().getMultiUserChatServices());
     }
 }

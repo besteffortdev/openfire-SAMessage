@@ -207,9 +207,14 @@ class BridgeLogicTest {
             List<String> departed = new ArrayList<>();
             registry.addListener(new RecordingListener(new ArrayList<>(), new ArrayList<>(), departed));
 
+            // A stale time BEFORE the start time carries no usable interval, so with no grace the
+            // contact is valid only for the moment it arrived. The absolute timestamp is
+            // deliberately not what decides this — expiry is measured against our own clock, so
+            // real time has to pass before the sweep can evict.
             registry.observe(beacon("ANDROID-3", "CHARLIE", "Red", "2020-01-01T00:00:00.000Z"));
             assertEquals(1, registry.size());
 
+            Thread.sleep(10);
             registry.sweep();
 
             assertEquals(0, registry.size());
