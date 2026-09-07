@@ -7,18 +7,20 @@ package com.igniterealtime.openfire.plugin.samessage.cot;
  *   <caption>Frame layouts</caption>
  *   <tr><th>Format</th><th>Layout</th><th>Transport</th></tr>
  *   <tr><td>Version 0</td><td>bare CoT XML, no header</td><td>anywhere</td></tr>
- *   <tr><td>Version 1 mesh</td><td>{@code 0xbf <version varint> 0xbf <TakMessage>}</td><td>UDP datagram</td></tr>
+ *   <tr><td>Version 1 mesh</td><td>{@code 0xbf <version varint> 0xbf <TakMessage>}</td><td>UDP datagram, and TCP peer-to-peer</td></tr>
  *   <tr><td>Version 1 stream</td><td>{@code 0xbf <length varint> <TakMessage>}</td><td>TCP to a TAK server</td></tr>
  * </table>
  *
  * <p>Detection is by first byte: {@code 0xbf} means a TAK frame, anything else (in practice
  * {@code '<'}) means XML. That single byte is the whole discriminator the protocol gives you, and
  * it works because {@code 0xbf} is not valid UTF-8 as a leading byte, so a well-formed XML
- * document can never start with it.</p>
+ * document can never start with it. Mesh and stream then differ only in what follows the varint,
+ * so telling them apart means reading it and looking one byte further.</p>
  *
- * <p>Only the mesh layout is produced here — this plugin sits on a multicast segment, not a TCP
- * server connection — but the stream layout is still recognised so a misconfigured peer produces
- * a clear diagnostic instead of a parse error.</p>
+ * <p>Transport does not decide layout. Mesh framing is what this plugin produces, and it is also
+ * what an ATAK client sends when it opens a TCP connection to answer a private message — the same
+ * bytes it would have broadcast, down a socket. Assuming TCP implied the stream layout is what
+ * made every such reply undecodable in 0.2.2.</p>
  */
 public final class TakFrame {
 
@@ -136,18 +138,32 @@ public final class TakFrame {
     private static final byte[] XML_TERMINATOR = "</event>".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
 
     /**
-     * Reads one frame from a connected stream, in whichever of the two formats a peer uses.
+     * Reads one frame from a connected stream, in whichever of the three formats a peer uses.
      *
-     * <p>Separate from {@link #decode} because a stream has no message boundaries: the datagram
-     * decoder can assume one packet is one frame and reject the stream layout outright, whereas
-     * here the length varint <em>is</em> the boundary. For XML there is no length at all, so the
-     * document is read up to its closing tag — which is sound for CoT specifically, since
-     * {@code <event>} is the root element and cannot nest.</p>
+     * <p>Separate from {@link #decode} because a stream has no message boundaries, and because all
+     * three layouts genuinely turn up on one. A TAK <em>server</em> connection carries the stream
+     * layout, where the length varint is the boundary. An ATAK client answering a one-to-one
+     * message carries the <em>mesh</em> layout instead — the same bytes it would have broadcast,
+     * sent down a socket — which has no length at all. XML has no length either, so the document is
+     * read up to its closing tag; sound for CoT specifically, since {@code <event>} is the root
+     * element and cannot nest.</p>
      *
+     * <p>Mesh and stream are told apart exactly as {@link #decode} does it: read the varint, then
+     * look at the next byte. A second {@code 0xbf} means the varint was a protocol version and the
+     * payload follows; anything else means it was a length. That peek is why this needs a stream
+     * supporting {@code mark}.</p>
+     *
+     * @param in a stream whose {@code markSupported()} is true
      * @return the decoded frame, or null at a clean end of stream
      * @throws CotParseException if the frame is malformed or exceeds {@link #MAX_STREAM_FRAME}
      */
     public static Decoded readStream(java.io.InputStream in) throws java.io.IOException, CotParseException {
+        if (!in.markSupported()) {
+            // Wrapping here instead would silently strip buffered bytes off the caller's stream
+            // between calls, losing whole messages. Better to refuse than to lose mail.
+            throw new IllegalArgumentException("readStream needs a mark-supporting stream; wrap it in a BufferedInputStream");
+        }
+
         int first = in.read();
         if (first < 0) return null;
 
@@ -155,7 +171,20 @@ public final class TakFrame {
             return new Decoded(VERSION_XML, TakMessage.of(readXmlDocument(in, first)));
         }
 
-        long length = readVarint(in);
+        long value = readVarint(in);
+
+        in.mark(1);
+        int next = in.read();
+        if (next == MAGIC) {
+            if (value != VERSION_PROTOBUF) {
+                throw new CotParseException("unsupported TAK mesh protocol version " + value);
+            }
+            byte[] payload = readMeshPayload(in);
+            return new Decoded(VERSION_PROTOBUF, TakProtobuf.decode(payload, 0, payload.length));
+        }
+        if (next >= 0) in.reset();      // not mesh after all: that byte is payload
+
+        long length = value;
         if (length <= 0 || length > MAX_STREAM_FRAME) {
             throw new CotParseException("TAK stream frame declares an unusable length of " + length);
         }
@@ -165,6 +194,31 @@ public final class TakFrame {
                 + " bytes, got " + payload.length);
         }
         return new Decoded(VERSION_PROTOBUF, TakProtobuf.decode(payload, 0, payload.length));
+    }
+
+    /**
+     * Reads the payload of a mesh frame that arrived on a stream, which runs to end of stream.
+     *
+     * <p>Mesh framing carries no length — on its own transport the datagram boundary supplies one.
+     * Over TCP the close is the only boundary there is, and an ATAK client delivering a reply does
+     * exactly that: it opens a connection, writes one event, and closes. So a peer that instead
+     * held the connection open would not be read until it hung up.</p>
+     */
+    private static byte[] readMeshPayload(java.io.InputStream in)
+        throws java.io.IOException, CotParseException {
+
+        java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream(1024);
+        byte[] chunk = new byte[4096];
+        int read;
+        while ((read = in.read(chunk)) > 0) {
+            buffer.write(chunk, 0, read);
+            if (buffer.size() > MAX_STREAM_FRAME) {
+                throw new CotParseException("TAK mesh frame on a stream exceeded "
+                    + MAX_STREAM_FRAME + " bytes");
+            }
+        }
+        if (buffer.size() == 0) throw new CotParseException("TAK mesh frame on a stream has no payload");
+        return buffer.toByteArray();
     }
 
     /** Accumulates bytes up to and including the closing {@code </event>} tag, then parses. */

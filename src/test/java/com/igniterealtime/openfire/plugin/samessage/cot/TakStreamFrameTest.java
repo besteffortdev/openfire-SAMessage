@@ -57,6 +57,18 @@ class TakStreamFrameTest {
         return out.toByteArray();
     }
 
+    /** The mesh layout — what an ATAK client actually sends when it answers a private message. */
+    private static byte[] meshFramed(String text) {
+        GeoChatMessage message = new GeoChatMessage();
+        message.senderUid = "ANDROID-cafebabe";
+        message.senderCallsign = "BLAZER";
+        message.chatroom = "demo-user";
+        message.chatroomId = "S-1-5-21-500";
+        message.text = text;
+        message.time = System.currentTimeMillis();
+        return TakFrame.encodeMesh(TakMessage.of(message.toCotEvent(null)));
+    }
+
     private static InputStream stream(byte[]... chunks) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         for (byte[] chunk : chunks) out.writeBytes(chunk);
@@ -87,6 +99,30 @@ class TakStreamFrameTest {
             assertNotNull(frame);
             assertEquals(TakFrame.VERSION_XML, frame.version());
             assertEquals("on my way", textOf(frame));
+        }
+
+        @Test
+        @DisplayName("a mesh frame sent down a socket is decoded")
+        void meshOverTcp() throws Exception {
+            // The case that broke one-to-one replies in 0.2.2. WinTAK answers a private message by
+            // opening a TCP connection and writing the same bytes it would have broadcast — mesh
+            // framing, 0xbf <version> 0xbf <payload> — not the stream layout a TAK server uses.
+            // Read as a stream frame, the version byte 0x01 is taken for a length of one, and the
+            // decoder is handed a single 0xbf: "protobuf: truncated varint", which is exactly what
+            // the live server logged for every reply an operator sent.
+            TakFrame.Decoded frame = TakFrame.readStream(stream(meshFramed("reply from the field")));
+            assertNotNull(frame);
+            assertEquals(TakFrame.VERSION_PROTOBUF, frame.version());
+            assertEquals("reply from the field", textOf(frame));
+        }
+
+        @Test
+        @DisplayName("a mesh frame is told from a stream frame by the byte after the varint")
+        void meshAndStreamAreNotConfused() throws Exception {
+            // Both layouts open with 0xbf and a varint, so the discriminator is the *next* byte.
+            // Getting this backwards silently swaps a version for a length, which is the whole bug.
+            assertEquals("m", textOf(TakFrame.readStream(stream(meshFramed("m")))));
+            assertEquals("s", textOf(TakFrame.readStream(stream(streamFramed("s")))));
         }
 
         @Test
@@ -182,6 +218,32 @@ class TakStreamFrameTest {
         void unterminatedXml() {
             byte[] partial = "<event version=\"2.0\" uid=\"x\" type=\"b-t-f\"><detail>".getBytes();
             assertThrows(CotParseException.class, () -> TakFrame.readStream(stream(partial)));
+        }
+
+        @Test
+        @DisplayName("a mesh frame in a protocol version we do not speak is refused")
+        void unsupportedMeshVersion() {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            out.write(TakFrame.MAGIC);
+            out.writeBytes(ProtoWire.varint(7));
+            out.write(TakFrame.MAGIC);
+            out.writeBytes(new byte[] {1, 2, 3});
+
+            assertThrows(CotParseException.class,
+                () -> TakFrame.readStream(new ByteArrayInputStream(out.toByteArray())));
+        }
+
+        @Test
+        @DisplayName("a mesh header with nothing after it is refused")
+        void emptyMeshPayload() {
+            // Distinct from a clean EOF: the peer announced a frame and then hung up mid-header.
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            out.write(TakFrame.MAGIC);
+            out.writeBytes(ProtoWire.varint(1));
+            out.write(TakFrame.MAGIC);
+
+            assertThrows(CotParseException.class,
+                () -> TakFrame.readStream(new ByteArrayInputStream(out.toByteArray())));
         }
 
         @Test
