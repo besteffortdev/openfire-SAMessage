@@ -6,6 +6,7 @@ import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContactRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.xmpp.packet.JID;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -50,19 +51,28 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
     }
 
     /**
-     * A callsign or team change. The rename half needs no special handling any more: an available
-     * presence to a new nickname is what a nickname change <em>is</em> in XEP-0045, so the room
-     * performs it properly — one occupant that changes name, rather than the leave-then-join this
-     * used to fake, which briefly showed the operator twice in every client.
+     * A callsign or team change.
+     *
+     * <p>A rename is a genuine change of address, because the callsign <em>is</em> the JID node.
+     * The old one has to be withdrawn explicitly and under the previous callsign — announcing the
+     * new name alone would join a second occupant and strand the first, since nothing would match
+     * its address any more.</p>
      */
     @Override
     public void onContactUpdated(MeshContact contact, String previousCallsign, String previousTeam) {
+        boolean renamed = previousCallsign != null && !previousCallsign.equals(contact.displayName());
+
         for (RoomBinding binding : bindings.all()) {
             boolean showsNow = shows(binding, contact);
-            if (showedUnder(binding, previousTeam) && !showsNow) {
+            boolean showedBefore = showedUnder(binding, previousTeam);
+
+            if (renamed && showedBefore) {
+                injector.leave(binding.roomJid, contact.uid, previousCallsign);
+            } else if (showedBefore && !showsNow) {
                 // Re-tasked to another team: they leave this room's roster.
-                injector.leave(binding.roomJid, contact.uid);
-            } else if (showsNow) {
+                injector.leave(binding.roomJid, contact.uid, contact.displayName());
+            }
+            if (showsNow) {
                 injector.announce(binding.roomJid, contact.uid, contact.displayName(), statusOf(contact));
             }
         }
@@ -71,7 +81,7 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
     @Override
     public void onContactExpired(MeshContact contact) {
         for (RoomBinding binding : bindings.all()) {
-            injector.leave(binding.roomJid, contact.uid);
+            injector.leave(binding.roomJid, contact.uid, contact.displayName());
         }
     }
 
@@ -99,7 +109,14 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
         // Both halves of the reconciliation, in this order: a room re-pointed from one team to
         // another has to lose the old team before it gains the new one, or a callsign present on
         // both teams collides with itself and gets a disambiguating suffix it does not need.
-        injector.retainOnly(roomJid, belong.stream().map(c -> c.uid).toList());
+        // Comparing whole addresses also sweeps out anyone still sitting here under a callsign they
+        // have since changed, which is the backstop for a rename this process did not see.
+        List<JID> keep = new ArrayList<>();
+        for (MeshContact contact : belong) {
+            JID jid = injector.jidFor(contact.uid, contact.displayName());
+            if (jid != null) keep.add(jid);
+        }
+        injector.retainOnly(roomJid, keep);
         for (MeshContact contact : belong) {
             injector.announce(roomJid, contact.uid, contact.displayName(), statusOf(contact));
         }

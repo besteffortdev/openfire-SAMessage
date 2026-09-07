@@ -50,12 +50,6 @@ public class MeshComponent implements Component {
 
     private static final Logger Log = LoggerFactory.getLogger(MeshComponent.class);
 
-    /**
-     * Resource on every mesh occupant's JID. MUC identifies an occupant by full JID, so this has to
-     * be present and stable; its value is arbitrary and never shown to anyone.
-     */
-    static final String RESOURCE = "atak";
-
     private static final String NS_DISCO_INFO = "http://jabber.org/protocol/disco#info";
     private static final String NS_DISCO_ITEMS = "http://jabber.org/protocol/disco#items";
 
@@ -138,31 +132,66 @@ public class MeshComponent implements Component {
 
     /**
      * The routable full JID a mesh contact occupies rooms under:
-     * {@code <sanitised uid>@mesh.example.org/atak}.
+     * {@code <callsign>@mesh.example.org/<uid hash>}, e.g. {@code blazer@mesh.example.org/4f2a91c7}.
      *
-     * <p>CoT UIDs are mostly JID-safe already (ANDROID-… identifiers, UUIDs, WinTAK machine SIDs),
-     * but nothing guarantees it, so anything outside a conservative safe set is replaced rather
-     * than risking an {@link IllegalArgumentException} from JID construction on a receive thread.
-     * The mapping has to be stable — room occupancy is looked up by full JID on every operation,
-     * and archived messages attribute to this address — and it must not merge two contacts into
-     * one.</p>
+     * <h2>Why the callsign is the node and the UID is the resource</h2>
+     * The bare JID is what a person sees — clients show an occupant's real address in a
+     * non-anonymous room, and it is what archived messages attribute to. A callsign is the name an
+     * operator actually goes by; a WinTAK machine SID
+     * ({@code s-1-5-21-3930077077-2944213393-...}) says nothing to anyone reading a roster.
+     *
+     * <p>But a callsign is chosen by its operator, so it is neither unique nor fixed, and identity
+     * built on it alone breaks in two ways: two operators both called BLAZER would share one full
+     * JID, which MUC reads as one user on two clients and collapses into a single occupant with a
+     * shared message history; and a callsign change would produce a JID that matches nothing,
+     * leaving the old occupant stranded in the room. The UID — which really is unique and really
+     * is fixed — goes in the resource, where it costs nothing visually and makes the full JID
+     * unique per contact regardless of what the callsign does. The rename is then a genuine
+     * identity change, and {@link MucInjector} withdraws the old address before announcing the
+     * new one.</p>
      */
-    public JID jidFor(String contactUid) {
-        return new JID(nodeFor(contactUid), domain(), RESOURCE);
+    public JID jidFor(String contactUid, String callsign) {
+        return new JID(nodeFor(contactUid, callsign), domain(), resourceFor(contactUid));
     }
 
     /**
-     * A JID node for a CoT UID: the UID itself when it is already usable, and otherwise a readable
-     * prefix of it plus a hash of the original.
+     * The node: the operator's callsign, sanitised, falling back to the UID for a contact heard
+     * from before it has named itself — a beacon can arrive without a {@code <contact callsign>},
+     * and an unreadable address beats no occupant at all.
+     */
+    static String nodeFor(String contactUid, String callsign) {
+        String fromCallsign = sanitise(callsign);
+        return fromCallsign == null ? nodeForUid(contactUid) : fromCallsign;
+    }
+
+    /**
+     * Distinguishes contacts that share a node. Derived from the UID so it is stable for the life
+     * of the contact and survives every callsign change.
+     */
+    static String resourceFor(String contactUid) {
+        return contactUid == null || contactUid.isBlank() ? "mesh" : shortHash(contactUid);
+    }
+
+    /** A JID node, or null when there is nothing usable left after sanitising. */
+    private static String sanitise(String value) {
+        if (value == null || value.isBlank()) return null;
+        String safe = value.strip().toLowerCase(Locale.ROOT)
+            .replaceAll("[^a-z0-9._-]", "-")
+            .replaceAll("^-+|-+$", "");
+        if (safe.isBlank()) return null;
+        return safe.length() > MAX_NODE ? safe.substring(0, MAX_NODE) : safe;
+    }
+
+    /**
+     * The fallback node, built from a CoT UID: the UID itself when it is already usable, and
+     * otherwise a readable prefix of it plus a hash of the original.
      *
-     * <p>The hash is what keeps the mapping injective. Both repairs this performs — replacing
+     * <p>The hash is what keeps this mapping injective. Both repairs it performs — replacing
      * illegal characters and truncating — are lossy on their own: {@code "@@@"} and {@code "///"}
      * flatten onto the same run of dashes, and two long UIDs sharing a prefix truncate to the same
-     * node. Either would silently merge two operators into one occupant sharing one message
-     * history. UIDs that need no repair are passed through untouched, so the address of a normal
-     * client stays legible and stable.</p>
+     * node. UIDs that need no repair are passed through untouched.</p>
      */
-    static String nodeFor(String contactUid) {
+    static String nodeForUid(String contactUid) {
         if (contactUid == null || contactUid.isBlank()) return "unknown";
 
         String lower = contactUid.toLowerCase(Locale.ROOT);

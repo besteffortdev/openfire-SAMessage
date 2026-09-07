@@ -31,7 +31,8 @@ import java.util.Set;
  * history, conversation logging and MAM all had to be driven by hand for the same reason, and each
  * of those hand-driven calls was a separate thing to get wrong.
  *
- * <p>Now a mesh contact joins for real, from a routable JID owned by {@link MeshComponent}, and
+ * <p>Now a mesh contact joins for real, from a routable JID owned by {@link MeshComponent} —
+ * {@code blazer@mesh.example.org/<uid hash>}, the operator's own callsign — and
  * Openfire does the rest: roster, history, logging, MAM, {@code MUCEventDispatcher}, nickname
  * changes with the XEP-0045 self-presence, and federation. All the hand-rolled bookkeeping this
  * class used to carry is gone because the room now performs it natively.</p>
@@ -46,7 +47,9 @@ import java.util.Set;
  * and the version it runs on, while the stanza has not changed since 2002.
  *
  * <h2>No state is tracked here</h2>
- * Whether a contact is in a room, and under what nickname, is asked of the room every time. Openfire
+ * Whether a contact is in a room, and under what nickname, is asked of the room every time. The
+ * address is derived from the callsign, so a rename is a real change of identity: the old address
+ * is withdrawn explicitly (see {@link #leave}) rather than renamed in place. Openfire
  * routes component traffic on the calling thread — there is no queue between
  * {@code PacketRouter.route} and the MUC service — so a join is complete by the time the routing
  * call returns and can be confirmed immediately. A private map of "who we think we joined" would
@@ -128,7 +131,7 @@ public class MucInjector {
         MUCRoom room = findRoom(roomJid);
         if (room == null) return false;
 
-        JID occupantJid = c.jidFor(contactUid);
+        JID occupantJid = c.jidFor(contactUid, nickname);
         MUCOccupant current = room.getOccupantByFullJID(occupantJid);
         String wanted = availableNickname(room, nickname, occupantJid);
 
@@ -166,15 +169,21 @@ public class MucInjector {
         return true;
     }
 
-    /** Withdraws one mesh contact from one room. Silent when they are not in it. */
-    public void leave(String roomJid, String contactUid) {
+    /**
+     * Withdraws one mesh contact from one room. Silent when they are not in it.
+     *
+     * @param callsign the callsign the contact is <em>currently in the room under</em>, which on a
+     *                 rename is the previous one — the address is derived from it, so withdrawing
+     *                 under the new name would find nothing and strand the old occupant
+     */
+    public void leave(String roomJid, String contactUid, String callsign) {
         MeshComponent c = component;
         if (c == null) return;
 
         MUCRoom room = findRoom(roomJid);
         if (room == null) return;
 
-        MUCOccupant occupant = room.getOccupantByFullJID(c.jidFor(contactUid));
+        MUCOccupant occupant = room.getOccupantByFullJID(c.jidFor(contactUid, callsign));
         if (occupant == null) return;
         sendLeave(room, occupant);
         Log.info("mesh contact {} left {}", occupant.getNickname(), roomJid);
@@ -187,25 +196,31 @@ public class MucInjector {
     }
 
     /**
-     * Withdraws the mesh occupants of a room whose contact is not in the given set — the half of
+     * The address a contact occupies rooms under, or null if the mesh domain is not registered.
+     * Callers that reconcile a roster need this to say which occupants should survive.
+     */
+    public JID jidFor(String contactUid, String callsign) {
+        MeshComponent c = component;
+        return c == null ? null : c.jidFor(contactUid, callsign);
+    }
+
+    /**
+     * Withdraws the mesh occupants of a room whose address is not in the given set — the half of
      * reconciling a roster that adding contacts cannot do.
      *
-     * <p>Membership is decided on the JID node rather than by remembering who was put where,
-     * which makes it work on occupants this process never joined: a room whose binding was
-     * re-pointed at a different team, or one still holding contacts from a previous run.</p>
+     * <p>Compared on the whole address rather than on remembered bookkeeping, which makes it work
+     * on occupants this process never joined: a room re-pointed at a different team, or one still
+     * holding contacts from a previous run. Because the node carries the callsign, it also catches
+     * a contact still sitting in the room under a name it has since changed.</p>
      */
-    public int retainOnly(String roomJid, Collection<String> contactUids) {
+    public int retainOnly(String roomJid, Collection<JID> keep) {
         MUCRoom room = findRoom(roomJid);
         if (room == null) return 0;
 
-        Set<String> keep = new HashSet<>();
-        for (String uid : contactUids) {
-            keep.add(MeshComponent.nodeFor(uid));
-        }
-
+        Set<JID> wanted = new HashSet<>(keep);
         int removed = 0;
         for (MUCOccupant occupant : meshOccupantsOf(room)) {
-            if (keep.contains(occupant.getUserAddress().getNode())) continue;
+            if (wanted.contains(occupant.getUserAddress())) continue;
             sendLeave(room, occupant);
             removed++;
         }
@@ -287,7 +302,7 @@ public class MucInjector {
         }
 
         Message message = new Message();
-        message.setFrom(c.jidFor(contactUid));
+        message.setFrom(c.jidFor(contactUid, nickname));
         message.setTo(room.getJID());
         message.setType(Message.Type.groupchat);
         message.setBody(body);
@@ -350,12 +365,14 @@ public class MucInjector {
         } catch (UserNotFoundException free) {
             return desired;
         }
-        return disambiguate(desired, occupantJid.getNode());
+        // Drawn from the resource, not the node: the node is now the callsign itself, so a suffix
+        // taken from it would append part of the name to the name ("BLAZER-azer").
+        return disambiguate(desired, occupantJid.getResource());
     }
 
-    static String disambiguate(String nickname, String node) {
-        String tail = node == null || node.isBlank() ? "mesh"
-            : node.substring(Math.max(0, node.length() - 4));
+    static String disambiguate(String nickname, String discriminator) {
+        String tail = discriminator == null || discriminator.isBlank() ? "mesh"
+            : discriminator.substring(Math.max(0, discriminator.length() - 4));
         return nickname + "-" + tail;
     }
 

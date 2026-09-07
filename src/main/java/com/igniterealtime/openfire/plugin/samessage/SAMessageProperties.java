@@ -105,8 +105,8 @@ public final class SAMessageProperties {
 
     /**
      * Subdomain the bridge registers as an XMPP component, giving mesh operators a routable address
-     * ({@code <cot uid>@<subdomain>.<xmpp domain>}) so they can be real MUC occupants rather than a
-     * client-side illusion.
+     * ({@code <callsign>@<subdomain>.<xmpp domain>}) so they can be real MUC occupants rather than
+     * a client-side illusion.
      *
      * <p>Changing it changes every mesh contact's JID, so archived messages from before the change
      * attribute to an address that no longer resolves. Change it only if something else already
