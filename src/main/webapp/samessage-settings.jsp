@@ -74,6 +74,12 @@
             SAMessageProperties.MESH_TEAM.setValue(
                 ParamUtils.getStringParameter(request, "meshTeam",
                     SAMessageProperties.MESH_TEAM.getDefaultValue()).strip());
+            SAMessageProperties.CALLSIGN_FROM_NICKNAME.setValue(
+                ParamUtils.getBooleanParameter(request, "callsignFromNickname"));
+            // Not stripped: a suffix is appended verbatim, and " (mesh)" leading with a space is a
+            // reasonable thing to want. Trailing whitespace is trimmed off the callsign anyway.
+            SAMessageProperties.CALLSIGN_SUFFIX.setValue(
+                ParamUtils.getStringParameter(request, "callsignSuffix", ""));
 
             // Rejoins the groups with the new settings, so an interface or address change takes
             // effect without reloading the plugin.
@@ -596,6 +602,34 @@
                         One of ATAK's teams: White, Yellow, Orange, Magenta, Red, Maroon, Purple,
                         Dark Blue, Blue, Cyan, Teal, Green, Dark Green, Brown. Pick one no operator
                         uses, so hiding it hides only these contacts.
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td width="1%" nowrap>
+                    <input type="checkbox" name="callsignFromNickname" id="callsignFromNickname"
+                           <%= SAMessageProperties.CALLSIGN_FROM_NICKNAME.getValue() ? "checked" : "" %>>
+                </td>
+                <td>
+                    <label for="callsignFromNickname">Use profile names as callsigns</label>
+                    <span class="jive-description">
+                        Operators see "Simon Gagnon" rather than "demo-user". Users with no profile
+                        name keep their account name. Affects only what is displayed &mdash; ATAK
+                        matches contacts by ID, so conversations in progress are unaffected.
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td width="1%" nowrap>&nbsp;</td>
+                <td>
+                    <label for="callsignSuffix">Add after every callsign:</label>
+                    <input type="text" name="callsignSuffix" id="callsignSuffix" size="16"
+                           value="<%= StringUtils.escapeForXML(SAMessageProperties.CALLSIGN_SUFFIX.getValue()) %>">
+                    <span class="jive-description">
+                        Applied in rooms and private chat alike, so one person has one name on the
+                        air. "-mesh" shows Simon Gagnon as <em>Simon Gagnon-mesh</em>, which is how
+                        an operator tells someone at a keyboard from a radio in the field. Leave
+                        empty to add nothing.
                     </span>
                 </td>
             </tr>

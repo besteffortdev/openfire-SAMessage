@@ -191,6 +191,28 @@ public final class SAMessageProperties {
         stringProp("plugin.samessage.meshRole", "Team Member");
 
     /**
+     * Whether an XMPP user reaches the mesh under their profile name rather than their account
+     * name. On means operators see "Simon Gagnon" where they would otherwise see "demo-user".
+     *
+     * <p>Purely what is <em>displayed</em>: ATAK correlates contacts by UID, and a UID is a hash of
+     * the bare JID, so this changes no identity and breaks no conversation in progress. A user with
+     * no profile name set falls back to the account name, which is why this can be left on.</p>
+     */
+    public static final SystemProperty<Boolean> CALLSIGN_FROM_NICKNAME =
+        boolProp("plugin.samessage.callsignFromNickname", true);
+
+    /**
+     * Appended to every XMPP user's callsign on the mesh — {@code -mesh} turns "Simon Gagnon" into
+     * "Simon Gagnon-mesh". Empty by default.
+     *
+     * <p>The point is telling people apart from radios at a glance. Profile names are not unique
+     * and are not chosen with a mesh in mind, so an operator can otherwise be left guessing whether
+     * a name in their contact list is a handset in the field or somebody at a desk.</p>
+     */
+    public static final SystemProperty<String> CALLSIGN_SUFFIX =
+        stringProp("plugin.samessage.callsignSuffix", "");
+
+    /**
      * How long an announced contact stays valid before ATAK expires it. Re-announced well inside
      * this window; raising it makes contacts survive more packet loss, lowering it makes them
      * disappear faster once the bridge stops.

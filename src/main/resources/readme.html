@@ -177,6 +177,32 @@
     That is faithful, because GeoChat addresses by callsign and would deliver to both of them anyway.
 </p>
 
+<h3>What operators see an XMPP user called</h3>
+
+<p>
+    Their <strong>profile name</strong> &mdash; so an operator reads "Simon Gagnon" rather than
+    "demo-user" &mdash; falling back to the account name for anyone who has not set one, which is
+    why <em>Use profile names as callsigns</em> can be left on for everybody. In a bridged room the
+    nickname the sender chose there is used instead, because it is already a name they picked and it
+    is what the room shows.
+</p>
+
+<p>
+    <em>Add after every callsign</em> appends whatever you put in it &mdash; set it to
+    <code>-mesh</code> and Simon Gagnon reaches the radio as <code>Simon Gagnon-mesh</code>. It
+    applies in rooms and private chat alike, deliberately: marking only one of them would show the
+    same person under two names on the same net. The point is that an operator glancing at a contact
+    list can tell someone at a keyboard from a radio in the field.
+</p>
+
+<p>
+    All of this is <strong>display only</strong>. ATAK correlates contacts by ID, and that ID is
+    derived from the account, so renaming a profile, changing the suffix or switching either setting
+    does not disturb a conversation in progress and does not create a second contact for anyone. Two
+    users who happen to share a profile name likewise stay two separate contacts &mdash; they simply
+    read alike, which is worth knowing before choosing this over account names.
+</p>
+
 <h2>Configuring from a file</h2>
 
 <p>

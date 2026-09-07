@@ -112,6 +112,8 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.FLOW_TAG.getValue(),
             SAMessageProperties.REMARKS_SOURCE_PREFIX.getValue(),
             SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue());
+        egress.configureCallsigns(SAMessageProperties.CALLSIGN_FROM_NICKNAME.getValue(),
+            SAMessageProperties.CALLSIGN_SUFFIX.getValue());
 
         // Accepts operators' replies. A private conversation is asymmetric on a mesh: we transmit
         // on the GeoChat group, but ATAK answers by connecting to the endpoint our contact beacon
@@ -309,6 +311,8 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.FLOW_TAG.getValue(),
             SAMessageProperties.REMARKS_SOURCE_PREFIX.getValue(),
             SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue());
+        egress.configureCallsigns(SAMessageProperties.CALLSIGN_FROM_NICKNAME.getValue(),
+            SAMessageProperties.CALLSIGN_SUFFIX.getValue());
         configureContactBeacon();
 
         stopTransport();
