@@ -217,7 +217,7 @@ public class MeshContactBeacon {
      * UID would create a contact that never receives anything.</p>
      */
     CotEvent contactEvent(JID user, int stale) {
-        String callsign = egress.callsignFor(user);
+        String callsign = GeoChatEgress.callsignFor(user);
         String uid = egress.uidFor(user, callsign);
         long now = System.currentTimeMillis();
 

@@ -112,8 +112,6 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.FLOW_TAG.getValue(),
             SAMessageProperties.REMARKS_SOURCE_PREFIX.getValue(),
             SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue());
-        egress.configureCallsigns(SAMessageProperties.CALLSIGN_FROM_NICKNAME.getValue(),
-            SAMessageProperties.CALLSIGN_SUFFIX.getValue());
 
         // Accepts operators' replies. A private conversation is asymmetric on a mesh: we transmit
         // on the GeoChat group, but ATAK answers by connecting to the endpoint our contact beacon
@@ -136,7 +134,8 @@ public class SAMessageManager implements CotListener {
         // Claims mesh.<domain> so mesh operators have a routable address, and clears out any
         // occupants a previous incarnation left behind. Must happen before the listener is
         // registered: MucEventBridge asks the injector whether a JID is ours on every room event.
-        injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue(), directMessages);
+        injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue(), directMessages,
+            SAMessageProperties.MESH_NICKNAME_SUFFIX.getValue());
 
         startRosterSharing();
 
@@ -300,7 +299,8 @@ public class SAMessageManager implements CotListener {
     public synchronized void reconfigure() {
         // Idempotent unless the subdomain itself changed, in which case it withdraws every occupant
         // from the old domain before claiming the new one.
-        injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue(), directMessages);
+        injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue(), directMessages,
+            SAMessageProperties.MESH_NICKNAME_SUFFIX.getValue());
         startRosterSharing();
         contacts.setGraceSeconds(SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue());
         loopGuard.configure(SAMessageProperties.UID_PREFIX.getValue(),
@@ -311,8 +311,6 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.FLOW_TAG.getValue(),
             SAMessageProperties.REMARKS_SOURCE_PREFIX.getValue(),
             SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue());
-        egress.configureCallsigns(SAMessageProperties.CALLSIGN_FROM_NICKNAME.getValue(),
-            SAMessageProperties.CALLSIGN_SUFFIX.getValue());
         configureContactBeacon();
 
         stopTransport();

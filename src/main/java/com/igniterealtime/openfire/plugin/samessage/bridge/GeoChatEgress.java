@@ -13,7 +13,6 @@ import com.igniterealtime.openfire.plugin.samessage.net.ProtocolNegotiator;
 import org.jivesoftware.openfire.XMPPServer;
 import org.jivesoftware.openfire.user.User;
 import org.jivesoftware.openfire.user.UserManager;
-import org.jivesoftware.openfire.user.UserNotFoundException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.xmpp.packet.JID;
@@ -30,15 +29,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * XMPP → mesh: turns a message posted in a bridged MUC room into a GeoChat event on the radio.
  *
  * <h2>How an XMPP user appears to ATAK operators</h2>
- * Under a stable synthetic CoT UID derived from their bare JID, and a callsign that is their MUC
- * nickname in a room and their profile name in a private message — plus a configured suffix, if one
- * is set, so a name on a radio says where it came from. The UID is the identity; the callsign is
- * only what is read, and changing it fragments nothing.
- *
- * <p>Nothing here beacons: a user who only ever posts in a room costs no recurring bandwidth and
- * appears on no map, which is the original bargain and still the common case. Private chat is the
- * exception, and {@link MeshContactBeacon} owns it — ATAK will not open a one-to-one conversation
- * with a UID it has never seen beacon, so users in one are announced for as long as it lasts.
+ * As a chat-only contact: a stable synthetic CoT UID derived from their bare JID, with their MUC
+ * nickname as the callsign. No situational-awareness beacons are ever emitted for them, so they do
+ * not appear on anyone's map and cost no recurring bandwidth — deliberate, because the mesh's
+ * capacity is the scarce resource and a VPN user has no meaningful position to report anyway.
  *
  * <p>The UID is derived deterministically rather than randomly so that it survives plugin reloads
  * and server restarts: ATAK correlates messages, receipts and contacts by UID, and a user whose
@@ -57,9 +51,6 @@ public class GeoChatEgress {
      * someone who has never spoken — not that anything breaks.
      */
     private static final int MAX_INDEXED_USERS = 5000;
-
-    /** Cap on a callsign built from free-text profile data, suffix included. */
-    private static final int MAX_CALLSIGN_LENGTH = 64;
 
     private final RoomBindingStore bindings;
     private final MeshContactRegistry contacts;
@@ -84,9 +75,6 @@ public class GeoChatEgress {
 
     private volatile String uidPrefix = "OPENFIRE";
     private volatile String flowTag = "Openfire-SAMessage";
-    private volatile boolean callsignFromNickname = true;
-    private volatile String callsignSuffix = "";
-    private volatile java.util.function.Function<JID, String> nicknames = GeoChatEgress::profileNickname;
     private volatile String remarksSourcePrefix = "BAO.F.ATAK";
 
     private final AtomicLong sent = new AtomicLong();
@@ -134,7 +122,7 @@ public class GeoChatEgress {
 
         GeoChatMessage message = new GeoChatMessage();
         message.senderUid = uidFor(senderJid, nickname);
-        message.senderCallsign = roomCallsignFor(nickname);
+        message.senderCallsign = nickname;
         message.chatroom = binding.chatroom;
         message.chatroomId = binding.chatroom;
         message.source = remarksSourcePrefix + "." + message.senderUid;
@@ -249,128 +237,19 @@ public class GeoChatEgress {
     /**
      * The callsign an XMPP user appears under when they message an operator directly.
      *
-     * <p>Their profile name where they have one, so an operator reads "Simon Gagnon" rather than
-     * "demo-user", falling back to the account name where they do not. A configured suffix is
-     * appended to whichever was used — {@code -mesh} being the point of it, marking at a glance
-     * which entries in a contact list are people at a keyboard rather than radios in the field.</p>
-     *
-     * <p>Display only. ATAK correlates contacts by UID and {@link #uidFor} hashes the bare JID, so
-     * renaming a profile changes what operators see and nothing else: conversations in progress
-     * survive it, and two users who happen to share a profile name stay two distinct contacts.</p>
+     * <p>The account name, because a direct message has no room and therefore no nickname to
+     * borrow. The same person can consequently reach the mesh under two names — their nickname from
+     * a room, their account name from a direct message — but their <em>UID</em> is the same either
+     * way, and ATAK correlates contacts by UID, so the two do not fragment into two contacts.</p>
      */
-    // Instance rather than static, and package-private rather than private: MeshContactBeacon must
-    // announce a contact under exactly the callsign a private message will carry, and the only way
-    // to guarantee that is for both to come from this one method on this one object.
-    String callsignFor(JID senderJid) {
-        return decorate(baseCallsignFor(senderJid));
-    }
-
-    /**
-     * A room message's callsign: the nickname the sender chose in that room, carrying the same
-     * suffix as everything else.
-     *
-     * <p>The nickname is kept rather than replaced by the profile name — it is already a name the
-     * person picked, and it is what the room shows. Only the suffix applies, because the suffix
-     * marks where a message came from, and marking direct messages alone would leave one person
-     * appearing under two different names on the same radio.</p>
-     */
-    String roomCallsignFor(String nickname) {
-        String cleaned = clean(nickname);
-        return decorate(cleaned == null ? "openfire" : cleaned);
-    }
-
-    /** The undecorated name: profile first, account name second, and a constant as a last resort. */
-    private String baseCallsignFor(JID senderJid) {
+    // Package-private rather than private: MeshContactBeacon must announce a contact under exactly
+    // the callsign and UID a private message will carry, and the only way to guarantee that is for
+    // both to come from here.
+    static String callsignFor(JID senderJid) {
         if (senderJid == null || senderJid.getNode() == null || senderJid.getNode().isBlank()) {
             return "openfire";
         }
-        if (callsignFromNickname) {
-            String nickname = clean(lookUpNickname(senderJid));
-            if (nickname != null) return nickname;
-        }
         return senderJid.getNode();
-    }
-
-    /**
-     * Appends the configured suffix, if there is one.
-     *
-     * <p>Whitespace is flattened but a <em>leading</em> space is kept, because " (mesh)" is as
-     * reasonable a thing to want as "-mesh" and stripping it would silently produce
-     * "Simon Gagnon(mesh)". The cap is applied after joining, so a long name plus a suffix cannot
-     * add up to more than a callsign is allowed to be.</p>
-     */
-    private String decorate(String callsign) {
-        String suffix = callsignSuffix == null ? ""
-            : callsignSuffix.replaceAll("[\\p{Cntrl}]", " ").replaceAll("\\s+", " ");
-        if (suffix.isBlank()) return callsign;
-
-        String combined = (callsign + suffix).stripTrailing();
-        return combined.length() > MAX_CALLSIGN_LENGTH
-            ? combined.substring(0, MAX_CALLSIGN_LENGTH).stripTrailing()
-            : combined;
-    }
-
-    /**
-     * Chooses the callsign style. Injected rather than read from
-     * {@link com.igniterealtime.openfire.plugin.samessage.SAMessageProperties} at the point of use,
-     * because a {@code SystemProperty} read needs a running server and that would put the one method
-     * the beacon and the message path must agree on beyond the reach of a unit test.
-     */
-    public void configureCallsigns(boolean fromNickname, String suffix) {
-        this.callsignFromNickname = fromNickname;
-        this.callsignSuffix = suffix;
-    }
-
-    /** Swapped in tests; {@link UserManager} needs a live server, and callsigns must stay testable. */
-    void setNicknameSource(java.util.function.Function<JID, String> nicknames) {
-        this.nicknames = nicknames;
-    }
-
-    /**
-     * The profile name behind a JID, or null if there is none to be had.
-     *
-     * <p>Guarded here rather than inside the lookup so the guarantee holds for any source, the
-     * injected ones included: this decides a display name, the caller has a correct fallback, and a
-     * directory that is slow, unreachable or simply has no such user must not be able to stop a
-     * message reaching the radio.</p>
-     */
-    private String lookUpNickname(JID user) {
-        try {
-            return nicknames.apply(user);
-        } catch (Exception directoryTrouble) {
-            Log.debug("no profile name for {}, using the account name: {}", user, directoryTrouble.toString());
-            return null;
-        }
-    }
-
-    /**
-     * The default source: the account's display name as Openfire holds it.
-     *
-     * <p>A JID with no account behind it is ordinary rather than exceptional — a component address,
-     * or a user removed since they last spoke — so it reads as "no profile name" and the account
-     * name is used.</p>
-     */
-    private static String profileNickname(JID user) {
-        try {
-            User account = UserManager.getInstance().getUser(user.getNode());
-            return account == null ? null : account.getName();
-        } catch (UserNotFoundException noSuchAccount) {
-            return null;
-        }
-    }
-
-    /**
-     * Trims a name to something a callsign can be, or null if nothing is left.
-     *
-     * <p>Profile names are free text and go onto a shared radio segment inside an XML attribute, so
-     * control characters and runs of whitespace are flattened and the result is capped. The cap is
-     * generous: it exists to stop a pathological name, not to enforce a house style.</p>
-     */
-    private static String clean(String raw) {
-        if (raw == null) return null;
-        String cleaned = raw.replaceAll("[\\p{Cntrl}]", " ").replaceAll("\\s+", " ").strip();
-        if (cleaned.isEmpty()) return null;
-        return cleaned.length() > MAX_CALLSIGN_LENGTH ? cleaned.substring(0, MAX_CALLSIGN_LENGTH).strip() : cleaned;
     }
 
     // ── finding the XMPP user behind a synthetic UID ────────────────────────────

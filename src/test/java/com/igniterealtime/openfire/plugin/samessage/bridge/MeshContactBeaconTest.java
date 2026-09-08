@@ -26,31 +26,15 @@ class MeshContactBeaconTest {
 
     private static final JID USER = new JID("demo-user@demo-xmpp.example.net");
 
-    /**
-     * Enough of an egress to mint UIDs and callsigns; nothing here reaches a transport.
-     *
-     * <p>The profile lookup is stubbed out because the real one needs a running server. Returning
-     * null is what a user with no profile name produces, so the default fixture exercises the
-     * account-name fallback; the tests that care about profile names supply their own.</p>
-     */
+    /** Enough of an egress to mint UIDs; nothing here reaches a transport. */
     private static GeoChatEgress egress() {
-        GeoChatEgress egress = new GeoChatEgress(null, null, null, null, null, 60);
-        egress.setNicknameSource(jid -> null);
-        return egress;
-    }
-
-    /** A beacon and the egress it must agree with, since agreeing is the thing under test. */
-    private record Fixture(MeshContactBeacon beacon, GeoChatEgress egress) {
-    }
-
-    private static Fixture fixture(GeoChatEgress egress) {
-        MeshContactBeacon beacon = new MeshContactBeacon(null, null, egress, null);
-        beacon.configure("White", "Team Member", 180, 900, "Openfire-SAMessage");
-        return new Fixture(beacon, egress);
+        return new GeoChatEgress(null, null, null, null, null, 60);
     }
 
     private static MeshContactBeacon beacon() {
-        return fixture(egress()).beacon();
+        MeshContactBeacon beacon = new MeshContactBeacon(null, null, egress(), null);
+        beacon.configure("White", "Team Member", 180, 900, "Openfire-SAMessage");
+        return beacon;
     }
 
     @Nested
@@ -130,14 +114,15 @@ class MeshContactBeaconTest {
             // This is the invariant the whole feature rests on. ATAK ties an incoming GeoChat to a
             // conversation by the sender's UID, so a beacon announcing anything else produces a
             // contact that exists and never receives a message.
-            Fixture f = fixture(egress());
-            GeoChatEgress egress = f.egress();
+            GeoChatEgress egress = egress();
+            MeshContactBeacon beacon = new MeshContactBeacon(null, null, egress, null);
+            beacon.configure("White", "Team Member", 180, 900, "Openfire-SAMessage");
 
-            String announced = f.beacon().contactEvent(USER, 180).uid;
+            String announced = beacon.contactEvent(USER, 180).uid;
 
             GeoChatMessage message = GeoChatEgress.directMessage(
-                egress.uidFor(USER, egress.callsignFor(USER)),
-                egress.callsignFor(USER),
+                egress.uidFor(USER, GeoChatEgress.callsignFor(USER)),
+                GeoChatEgress.callsignFor(USER),
                 "S-1-5-21-500", "BLAZER", "on my way", "BAO.F.ATAK");
 
             assertEquals(announced, message.senderUid);
@@ -148,26 +133,8 @@ class MeshContactBeaconTest {
         @Test
         @DisplayName("the announced callsign is the one the message is signed with")
         void callsignMatchesTheSender() {
-            Fixture f = fixture(egress());
-            Element contact = f.beacon().contactEvent(USER, 180).detailChild("contact");
-            assertEquals(f.egress().callsignFor(USER), contact.attributeValue("callsign"));
-        }
-
-        @Test
-        @DisplayName("a profile name and its suffix reach the beacon, not the account name")
-        void announcesTheProfileNameWithSuffix() {
-            // The whole point of the setting: an operator reads a person's name, marked so they can
-            // tell a desk from a radio. If the beacon and the message path disagreed about this the
-            // contact would carry one name and the conversation another.
-            GeoChatEgress egress = egress();
-            egress.setNicknameSource(jid -> "Simon Gagnon");
-            egress.configureCallsigns(true, "-mesh");
-
-            Fixture f = fixture(egress);
-            Element contact = f.beacon().contactEvent(USER, 180).detailChild("contact");
-
-            assertEquals("Simon Gagnon-mesh", contact.attributeValue("callsign"));
-            assertEquals("Simon Gagnon-mesh", f.egress().callsignFor(USER));
+            Element contact = beacon().contactEvent(USER, 180).detailChild("contact");
+            assertEquals(GeoChatEgress.callsignFor(USER), contact.attributeValue("callsign"));
         }
     }
 

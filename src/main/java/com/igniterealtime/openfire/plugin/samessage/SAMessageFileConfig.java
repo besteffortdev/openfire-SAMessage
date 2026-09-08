@@ -43,7 +43,6 @@ import java.util.function.Predicate;
  *     </mesh>
  *     <behaviour protocol="auto" egressPerMinute="60" contactGraceSeconds="60"
  *                announceSeconds="60" uidPrefix="OPENFIRE" flowTag="Openfire-SAMessage"
- *                callsignFromNickname="true" callsignSuffix="-mesh"
  *                remarksSource="BAO.F.ATAK"/>
  *     <roster sharing="true" group="ATAK Mesh" visibleTo="Ops,Field" directMessages="true"/>
  *     <defaults direction="BOTH" occupants="true">
@@ -86,9 +85,6 @@ public class SAMessageFileConfig {
     private static final Predicate<String> LABEL = v -> v.matches("[A-Za-z0-9][A-Za-z0-9-]*");
 
     private static final Predicate<String> NOT_EMPTY = v -> !v.isEmpty();
-
-    /** For settings where empty is a meaningful value — "append nothing" — rather than a mistake. */
-    private static final Predicate<String> ANY = v -> true;
 
     private static final Predicate<String> PROTOCOL =
         v -> v.equalsIgnoreCase("auto") || v.equals("0") || v.equals("1");
@@ -247,11 +243,7 @@ public class SAMessageFileConfig {
             + applyString(behaviour, "flowTag", SAMessageProperties.FLOW_TAG, NOT_EMPTY,
                 "a non-empty tag", warnings)
             + applyString(behaviour, "remarksSource", SAMessageProperties.REMARKS_SOURCE_PREFIX,
-                NOT_EMPTY, "a non-empty prefix", warnings)
-            + applyBool(behaviour, "callsignFromNickname",
-                SAMessageProperties.CALLSIGN_FROM_NICKNAME, warnings)
-            + applyString(behaviour, "callsignSuffix", SAMessageProperties.CALLSIGN_SUFFIX,
-                ANY, "any text, or empty to add nothing", warnings);
+                NOT_EMPTY, "a non-empty prefix", warnings);
     }
 
     /**
@@ -270,7 +262,9 @@ public class SAMessageFileConfig {
                 "a group name", warnings)
             + applyString(roster, "visibleTo", SAMessageProperties.ROSTER_VISIBLE_TO, ANYTHING,
                 null, warnings)
-            + applyBool(roster, "directMessages", SAMessageProperties.DIRECT_MESSAGES, warnings);
+            + applyBool(roster, "directMessages", SAMessageProperties.DIRECT_MESSAGES, warnings)
+            + applyString(roster, "nicknameSuffix", SAMessageProperties.MESH_NICKNAME_SUFFIX,
+                ANYTHING, null, warnings);
     }
 
     /**

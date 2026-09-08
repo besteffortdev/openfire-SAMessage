@@ -4,6 +4,7 @@ import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
 import org.dom4j.Element;
 import org.jivesoftware.openfire.XMPPServer;
 import org.jivesoftware.openfire.component.InternalComponentManager;
+import org.jivesoftware.openfire.user.UserNameManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.xmpp.component.Component;
@@ -66,6 +67,7 @@ public class MeshComponent implements Component {
 
     private static final String NS_DISCO_INFO = "http://jabber.org/protocol/disco#info";
     private static final String NS_DISCO_ITEMS = "http://jabber.org/protocol/disco#items";
+    private static final String NS_VCARD = "vcard-temp";
 
     /**
      * How long someone who asked after a mesh contact is remembered, so that later changes can be
@@ -94,6 +96,7 @@ public class MeshComponent implements Component {
     private volatile String domain;
     private volatile boolean registered;
     private volatile MeshDirectory directory;
+    private volatile String nicknameSuffix = "-mesh";
 
     public MeshComponent(String subdomain) {
         // Lower-cased because JID domains are: an admin who sets "Mesh" would otherwise get a
@@ -116,6 +119,9 @@ public class MeshComponent implements Component {
         try {
             InternalComponentManager.getInstance().addComponent(subdomain, this);
             registered = true;
+            // Openfire asks this whenever it needs a human-readable name for one of our JIDs, which
+            // is what puts the callsign — rather than the address — in a contact list.
+            UserNameManager.addUserNameProvider(domain(), this::nicknameFor);
             Log.info("mesh occupants will appear on {}", domain());
             return true;
         } catch (ComponentException e) {
@@ -132,6 +138,11 @@ public class MeshComponent implements Component {
         if (!registered) return;
         registered = false;
         try {
+            UserNameManager.removeUserNameProvider(domain());
+        } catch (Exception e) {
+            Log.debug("could not remove the name provider for {}: {}", domain(), e.getMessage());
+        }
+        try {
             // The two-argument form is the hot-reload-safe one: it is a no-op if another
             // incarnation of this plugin has already claimed the subdomain, where the
             // single-argument form would tear down whatever is currently registered.
@@ -143,6 +154,34 @@ public class MeshComponent implements Component {
 
     public boolean isRegistered() {
         return registered;
+    }
+
+    // ── what an operator is called in Openfire ──────────────────────────────────
+
+    /** Sets the text appended to every callsign; empty means the callsign alone. */
+    public void setNicknameSuffix(String suffix) {
+        this.nicknameSuffix = suffix == null ? "" : suffix;
+    }
+
+    /**
+     * The name Openfire shows for a mesh address: the operator's callsign, plus the configured
+     * suffix.
+     *
+     * <p>Taken from the live contact rather than from the address, because the address is a lossy
+     * derivation of the callsign — "Alpha 1" becomes {@code alpha-1@mesh...} — and showing the node
+     * would present operators under a name they never chose. Falls back to that node for a contact
+     * that has gone off the air, so a name is always produced: this feeds contact lists, and
+     * returning null there leaves a blank entry.</p>
+     */
+    String nicknameFor(JID meshJid) {
+        MeshDirectory current = directory;
+        MeshContact contact = current == null ? null : current.lookup(meshJid);
+
+        String callsign = contact != null ? contact.displayName() : meshJid.getNode();
+        if (callsign == null || callsign.isBlank()) return meshJid.toBareJID();
+
+        String suffix = nicknameSuffix;
+        return suffix == null || suffix.isBlank() ? callsign : callsign + suffix;
     }
 
     /**
@@ -521,6 +560,13 @@ public class MeshComponent implements Component {
         } else if (IQ.Type.get == iq.getType() && NS_DISCO_ITEMS.equals(namespace)) {
             // Deliberately empty: the mesh roster belongs in the rooms, not in a service listing.
             reply.setChildElement("query", NS_DISCO_ITEMS);
+        } else if (IQ.Type.get == iq.getType() && NS_VCARD.equals(namespace)) {
+            // The card a client opens on a contact. Without this it gets service-unavailable and
+            // shows the raw address, which is how an operator ends up displayed as "blazer".
+            Element vcard = reply.setChildElement("vCard", NS_VCARD);
+            String nickname = nicknameFor(iq.getTo());
+            vcard.addElement("NICKNAME").setText(nickname);
+            vcard.addElement("FN").setText(nickname);
         } else {
             reply.setError(PacketError.Condition.service_unavailable);
         }

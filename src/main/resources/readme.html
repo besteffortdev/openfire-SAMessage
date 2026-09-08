@@ -48,9 +48,18 @@
 <p>
     Switch on <em>Show mesh operators in users' contact lists</em> and each operator currently on
     the air appears in ordinary users' rosters, showing as online or offline as they come and go,
-    with their ATAK team as their status. Turn on <em>Allow one-to-one chat</em> as well and they
-    can be messaged privately: the message goes out as a directed GeoChat, and the operator's reply
-    comes back as an ordinary one-to-one chat.
+    with their ATAK team as their status.
+</p>
+
+<p>
+    They are named by the <strong>callsign</strong> their client beacons, in contact lists and in
+    user cards alike, with <em>Add after callsign</em> appended &mdash; <code>-mesh</code> by
+    default, so BLAZER reads as <code>BLAZER-mesh</code> and a radio is never mistaken for an
+    account. Empty the field for the callsign on its own. This is what an operator is called, not
+    where they are addressed: the routing address is built from the callsign alone, so renaming
+    changes nothing about delivery. It matters because that address is a flattened form &mdash;
+    "Alpha 1" becomes <code>alpha-1</code> &mdash; and without a name to show, clients display the
+    flattened version.
 </p>
 
 <p>
@@ -133,13 +142,18 @@
     use the System Properties page above.
 </p>
 
-<h3>Making one-to-one chat work in both directions</h3>
+<h2>One-to-one chat with operators</h2>
 
 <p>
-    The two directions of a private chat do not use the same transport, and the difference decides
-    what you have to switch on. A message <em>to</em> an operator is a directed GeoChat on the
-    multicast group. Their reply is not its mirror: ATAK looks the correspondent up in its contact
-    list, reads the address their beacon advertised, and opens a TCP connection straight to it.
+    Turn on <em>Allow one-to-one chat with mesh operators</em> and any user can message an operator
+    privately, with no room binding involved.
+</p>
+
+<p>
+    The two directions do not use the same transport, and the difference decides what else you have
+    to switch on. A message <em>to</em> an operator is a directed GeoChat on the multicast group.
+    Their reply is not its mirror: ATAK looks the correspondent up in its contact list, reads the
+    address their beacon advertised, and opens a TCP connection straight to it.
 </p>
 
 <p>
@@ -177,32 +191,6 @@
     That is faithful, because GeoChat addresses by callsign and would deliver to both of them anyway.
 </p>
 
-<h3>What operators see an XMPP user called</h3>
-
-<p>
-    Their <strong>profile name</strong> &mdash; so an operator reads "Simon Gagnon" rather than
-    "demo-user" &mdash; falling back to the account name for anyone who has not set one, which is
-    why <em>Use profile names as callsigns</em> can be left on for everybody. In a bridged room the
-    nickname the sender chose there is used instead, because it is already a name they picked and it
-    is what the room shows.
-</p>
-
-<p>
-    <em>Add after every callsign</em> appends whatever you put in it &mdash; set it to
-    <code>-mesh</code> and Simon Gagnon reaches the radio as <code>Simon Gagnon-mesh</code>. It
-    applies in rooms and private chat alike, deliberately: marking only one of them would show the
-    same person under two names on the same net. The point is that an operator glancing at a contact
-    list can tell someone at a keyboard from a radio in the field.
-</p>
-
-<p>
-    All of this is <strong>display only</strong>. ATAK correlates contacts by ID, and that ID is
-    derived from the account, so renaming a profile, changing the suffix or switching either setting
-    does not disturb a conversation in progress and does not create a second contact for anyone. Two
-    users who happen to share a profile name likewise stay two separate contacts &mdash; they simply
-    read alike, which is worth knowing before choosing this over account names.
-</p>
-
 <h2>Configuring from a file</h2>
 
 <p>
@@ -222,7 +210,8 @@
     &lt;behaviour protocol="auto" egressPerMinute="60" contactGraceSeconds="60"
                announceSeconds="60" uidPrefix="OPENFIRE" flowTag="Openfire-SAMessage"
                remarksSource="BAO.F.ATAK"/&gt;
-    &lt;roster sharing="true" group="ATAK Mesh" visibleTo="Ops,Field" directMessages="true"/&gt;
+    &lt;roster sharing="true" group="ATAK Mesh" visibleTo="Ops,Field" directMessages="true"
+            nicknameSuffix="-mesh"/&gt;
     &lt;defaults direction="BOTH" occupants="true"&gt;
       &lt;rule pattern="cyan-*" chatroom="Cyan"/&gt;
       &lt;rule pattern="mesh-*" chatroom="All Chat Rooms"/&gt;

@@ -74,12 +74,10 @@
             SAMessageProperties.MESH_TEAM.setValue(
                 ParamUtils.getStringParameter(request, "meshTeam",
                     SAMessageProperties.MESH_TEAM.getDefaultValue()).strip());
-            SAMessageProperties.CALLSIGN_FROM_NICKNAME.setValue(
-                ParamUtils.getBooleanParameter(request, "callsignFromNickname"));
-            // Not stripped: a suffix is appended verbatim, and " (mesh)" leading with a space is a
-            // reasonable thing to want. Trailing whitespace is trimmed off the callsign anyway.
-            SAMessageProperties.CALLSIGN_SUFFIX.setValue(
-                ParamUtils.getStringParameter(request, "callsignSuffix", ""));
+            // Not stripped: " (mesh)" is as reasonable as "-mesh", and a leading space is the only
+            // way to write it. An empty field means the callsign alone, so no default is applied.
+            SAMessageProperties.MESH_NICKNAME_SUFFIX.setValue(
+                ParamUtils.getStringParameter(request, "meshNicknameSuffix", ""));
 
             // Rejoins the groups with the new settings, so an interface or address change takes
             // effect without reloading the plugin.
@@ -493,7 +491,7 @@
     </div>
 
     <br>
-    <div class="jive-contentBoxHeader">Contact lists and direct messages</div>
+    <div class="jive-contentBoxHeader">Contact lists</div>
     <div class="jive-contentBox">
         <%
             String rosterProblem = com.igniterealtime.openfire.plugin.samessage.bridge.MeshRosterGroup
@@ -512,8 +510,8 @@
                 <td>
                     <label for="rosterSharing"><b>Show mesh operators in users' contact lists</b></label><br>
                     <span class="jive-description">
-                        Operators on the air appear in contact lists, online or offline as they
-                        come and go. Nothing is written to LDAP.
+                        Operators appear in contact lists as they come and go. Nothing is written
+                        to LDAP.
                         <% if (sharedCount >= 0) { %>
                             Sharing <b><%= sharedCount %></b> contact(s).
                         <% } %>
@@ -544,7 +542,25 @@
                     </span>
                 </td>
             </tr>
-            <tr><td colspan="2">&nbsp;</td></tr>
+            <tr>
+                <td nowrap><label for="meshNicknameSuffix">Add after callsign:</label></td>
+                <td>
+                    <input type="text" name="meshNicknameSuffix" id="meshNicknameSuffix" size="16"
+                           value="<%= StringUtils.escapeForXML(SAMessageProperties.MESH_NICKNAME_SUFFIX.getValue()) %>">
+                    <br>
+                    <span class="jive-description">
+                        Operators are named by their callsign in contact lists and user cards.
+                        This is added after it, so BLAZER shows as <em>BLAZER-mesh</em>. Empty for
+                        the callsign alone.
+                    </span>
+                </td>
+            </tr>
+        </table>
+    </div>
+
+    <div class="jive-contentBoxHeader">One-to-one chat</div>
+    <div class="jive-contentBox">
+        <table cellpadding="3" cellspacing="0" border="0" width="100%">
             <tr>
                 <td width="1%" nowrap>
                     <input type="checkbox" name="directMessages" id="directMessages"
@@ -553,8 +569,8 @@
                 <td>
                     <label for="directMessages"><b>Allow one-to-one chat with mesh operators</b></label><br>
                     <span class="jive-description">
-                        Private chat with an operator, carried as a directed GeoChat. Needs no
-                        room binding, so every user gets a route onto the radio.
+                        Private chat with an operator, carried as a directed GeoChat. Needs no room
+                        binding.
                         <% if (manager.getDirectMessages() != null) {
                             var dmStats = manager.getDirectMessages().stats(); %>
                             Carried <%= dmStats.toMesh() %> to the mesh,
@@ -572,12 +588,10 @@
                 <td>
                     <label for="meshPresence"><b>Announce chatting users on the mesh</b></label><br>
                     <span class="jive-description">
-                        Required for operators to reply. ATAK will not open a private conversation
-                        with a user it has never seen beacon, so users are announced as ATAK
-                        contacts while a conversation is live and dropped when it goes quiet.
-                        They appear on operators' maps &mdash; on a mesh a contact and a map marker
-                        are the same object &mdash; so put them on their own team below and hide
-                        that team in ATAK's overlay manager.
+                        Required for operators to reply: ATAK will not open a conversation with a
+                        user it has never seen beacon. Announced only while a conversation is live.
+                        They appear on operators' maps, so give them their own team below and hide
+                        it in ATAK's overlay manager.
                         <%
                             var beaconStats = manager.contactBeaconStats();
                             var unicastStats = manager.unicastStats();
@@ -599,37 +613,8 @@
                     <input type="text" name="meshTeam" id="meshTeam" size="16"
                            value="<%= StringUtils.escapeForXML(SAMessageProperties.MESH_TEAM.getValue()) %>">
                     <span class="jive-description">
-                        One of ATAK's teams: White, Yellow, Orange, Magenta, Red, Maroon, Purple,
-                        Dark Blue, Blue, Cyan, Teal, Green, Dark Green, Brown. Pick one no operator
-                        uses, so hiding it hides only these contacts.
-                    </span>
-                </td>
-            </tr>
-            <tr>
-                <td width="1%" nowrap>
-                    <input type="checkbox" name="callsignFromNickname" id="callsignFromNickname"
-                           <%= SAMessageProperties.CALLSIGN_FROM_NICKNAME.getValue() ? "checked" : "" %>>
-                </td>
-                <td>
-                    <label for="callsignFromNickname">Use profile names as callsigns</label>
-                    <span class="jive-description">
-                        Operators see "Simon Gagnon" rather than "demo-user". Users with no profile
-                        name keep their account name. Affects only what is displayed &mdash; ATAK
-                        matches contacts by ID, so conversations in progress are unaffected.
-                    </span>
-                </td>
-            </tr>
-            <tr>
-                <td width="1%" nowrap>&nbsp;</td>
-                <td>
-                    <label for="callsignSuffix">Add after every callsign:</label>
-                    <input type="text" name="callsignSuffix" id="callsignSuffix" size="16"
-                           value="<%= StringUtils.escapeForXML(SAMessageProperties.CALLSIGN_SUFFIX.getValue()) %>">
-                    <span class="jive-description">
-                        Applied in rooms and private chat alike, so one person has one name on the
-                        air. "-mesh" shows Simon Gagnon as <em>Simon Gagnon-mesh</em>, which is how
-                        an operator tells someone at a keyboard from a radio in the field. Leave
-                        empty to add nothing.
+                        White, Yellow, Orange, Magenta, Red, Maroon, Purple, Dark Blue, Blue, Cyan,
+                        Teal, Green, Dark Green or Brown. Pick one no operator uses.
                     </span>
                 </td>
             </tr>
