@@ -1,63 +1,74 @@
 # Openfire SA Message — ATAK GeoChat bridge
 
-Bridges **ATAK / WinTAK GeoChat** on a radio mesh into **Openfire MUC rooms**, so operators inside
-the mesh and users connected over the VPN can talk to each other. Neither side installs anything or
-changes how it works: ATAK operators use GeoChat as normal, XMPP users use their normal client.
+Bridges **ATAK / WinTAK GeoChat** on a radio mesh into [Openfire](https://www.igniterealtime.org/projects/openfire/) —
+group chat rooms, contact lists, and one-to-one chat — so operators inside the mesh and users
+connected over the VPN can talk to each other. Neither side installs anything or changes how it
+works: ATAK operators use GeoChat as normal, XMPP users use their normal client.
 
 There is no TAK Server involved. The plugin joins the ATAK multicast groups directly on one of the
 Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 
+## Contents
+
+- [Features](#features)
+- [Requirements](#requirements)
+- [Build](#build) · [Install](#install) · [Quick start](#quick-start)
+- [Admin console reference](#admin-console-reference)
+- [Mesh operators in contact lists](#mesh-operators-in-contact-lists)
+- [One-to-one chat with operators](#one-to-one-chat-with-operators)
+- [Declarative config (openfire.xml)](#declarative-config-openfirexml)
+- [Configuration properties](#configuration-properties)
+- [Security](#security)
+- [How it works](#how-it-works)
+- [The protocol, as implemented](#the-protocol-as-implemented)
+- [Project layout](#project-layout)
+- [Status](#status)
+- [License](#license)
+
 ---
 
-## How it works
+## Features
 
-```
-mesh NIC ──224.10.10.1:17012 (GeoChat)──┐
-         ──239.2.3.1:6969   (SA)────────┤
-                                        ▼
-                              MulticastTransport
-                          (join / send, one socket per group)
-                                        │
-                                    TakFrame
-                     (0xbf? → protobuf : XML — auto-detected)
-                                        │
-                    ┌───────────────────┴────────────────────┐
-                    ▼                                        ▼
-          MeshContactRegistry                         GeoChatIngress
-     (position beacons → who is on air,          (b-t-f → room lookup →
-      callsign, team, expiry)                     inject into the MUC room)
-                    │                                        │
-                    └──────► virtual MUC occupants ◄─────────┘
-                                        │
-                                 RoomBindingStore
-                          (which room follows which conversation)
-                                        ▲
-                                        │
-                                 GeoChatEgress
-                  (room message → CoT GeoChat → transmit on the mesh)
-```
-
-**Identity.** An XMPP user appears on the mesh as a chat-only contact: a stable synthetic CoT UID
-(`OPENFIRE.<12 hex of sha-256(bare JID)>`) with their MUC nickname as the callsign. The UID is
-derived, not random, because ATAK correlates contacts by UID — a user whose identity changed on
-every restart would fragment into many contacts in every operator's client. No position beacons are
-ever emitted for XMPP users, so they cost no recurring radio bandwidth and do not clutter anyone's
-map.
-
-**Mesh operators** appear in the room as virtual occupants named by their callsign, built from the
-position beacons the plugin is already receiving — this costs nothing on the wire.
-
-**Loop prevention** is belt and braces: everything transmitted carries both a known UID prefix and
-a `<_flow-tags_>` marker, either of which identifies our own echo, and recently-seen message UIDs
-are suppressed so ATAK's retransmits and overlapping radio coverage do not duplicate messages.
+- **Bridged rooms** — bind any MUC room to an ATAK conversation (`All Chat Rooms`, or a team like
+  `Cyan`). Messages flow both ways, or one way, per room.
+- **Room defaults by name** — glob rules such as `cyan-*=Cyan` bind a room the moment it is
+  created, which is the only way to cover room creation (Openfire's *Create New Room* page is a
+  core precompiled JSP a plugin cannot add fields to).
+- **Mesh operators as real MUC occupants** — not a client-side illusion. They join through an XMPP
+  component that owns `mesh.<domain>`, so `room.getOccupants()` really contains them and anything
+  reading server-side room state — MAM, disco, the sister federation plugin — sees them too.
+- **Mesh operators in contact lists** — every operator on the air appears in ordinary users'
+  rosters, online/offline as they come and go, with their ATAK team as their status. Uses
+  Openfire's own Contact List (Roster) Sharing; **nothing is written to LDAP or AD**. See
+  [Mesh operators in contact lists](#mesh-operators-in-contact-lists).
+- **Named by callsign, not by address** — an operator shows as `BLAZER-mesh` rather than the
+  flattened routing address, in contact lists and user cards alike. The suffix is configurable and
+  can be emptied.
+- **One-to-one chat, both directions** — a user can message an operator with no room binding
+  involved, and the operator can reply. The two directions do not use the same transport; see
+  [One-to-one chat with operators](#one-to-one-chat-with-operators).
+- **Unicast CoT listener** — TCP **4242** on the mesh interface, which is where an operator's
+  reply to a private message actually arrives. Bound to that one interface, capped, and idle-reaped.
+- **Both wire formats** — plain XML CoT and TAK Protocol version 1 (protobuf), auto-detected on
+  receive and negotiated on transmit. No `protobuf-java` dependency; the codec is written directly
+  against the wire format.
+- **Loop prevention, belt and braces** — everything transmitted carries a known UID prefix *and* a
+  `<_flow-tags_>` marker, either of which identifies our own echo, and recently-seen message UIDs
+  are suppressed so retransmits and overlapping radio coverage do not duplicate messages.
+- **Rate limiting that sheds rather than queues** — a busy room outruns a radio link; a tactical
+  message delivered minutes late is worse than not delivered.
+- **Declarative config** — the whole bridge can be declared in a `<samessage>` block in Openfire's
+  own `conf/openfire.xml`, so a server can be deployed already configured.
+- **Admin console UI** — a server-wide *ATAK Bridge* page with live counters, a per-room binding
+  page inside the room's own settings sidebar, and a defaults page for the naming rules.
 
 ---
 
 ## Requirements
 
-- Openfire 5.0.5 or later.
-- The Openfire host needs an interface on the mesh segment and must be able to join the multicast
-  groups.
+- Openfire **5.0.5+**
+- Java **17**
+- An interface on the mesh segment, able to join the ATAK multicast groups.
 
 > **If Openfire runs in Docker, this is the thing most likely to bite.** The default bridge network
 > does **not** deliver LAN multicast into a container. The container needs `--network host` or a
@@ -76,54 +87,399 @@ are suppressed so ATAK's retransmits and overlapping radio coverage do not dupli
 
 ---
 
-## Setup
+## Build
 
-1. Deploy the plugin (`./deploy.sh`). It ships **disabled**, so pushing it to a whole fleet is
-   inert.
-2. On the mesh-connected server: **Group Chat → ATAK Bridge**. Tick *Run the bridge on this
-   server*, set the network interface, save. The status panel should say "Listening on the mesh"
-   and mesh contacts should start appearing within a beacon interval.
-3. Bind a room: **Group Chat → Room Summary → (pick a room) → ATAK Bridge**. Choose the ATAK
-   conversation — `All Chat Rooms` for the broadcast everyone sees, or a team name (`Cyan`, `Red`,
-   …) for that team's chat. The field offers the teams currently seen on the mesh.
-4. Optional — **Group Chat → ATAK Bridge Defaults**: naming rules like `cyan-*=Cyan` bridge rooms
-   automatically the moment they are created, which covers the room-creation case (Openfire's
-   "Create New Room" page is a core precompiled JSP that a plugin cannot add fields to).
+```bash
+mvn package             # → target/samessage.jar (the Openfire plugin archive, ~180 KB)
+mvn test                # 147 tests, no server required
+mvn -o clean package    # must also pass: offline builds are a supported path
+```
 
-### Settings worth knowing
+There is deliberately **no bundled runtime dependency** — in particular no `protobuf-java`.
+Openfire's own POM excludes `com.google.protobuf:protobuf-java`, so it is not on the server
+classloader and would have to be shipped in `lib/` along with a protoc binary in the build. The TAK
+schema is ten flat proto3 messages of strings, doubles and varints, so
+[`ProtoWire`](src/main/java/com/igniterealtime/openfire/plugin/samessage/cot/ProtoWire.java) and
+[`TakProtobuf`](src/main/java/com/igniterealtime/openfire/plugin/samessage/cot/TakProtobuf.java)
+decode it directly. That keeps offline builds working and the jar small.
 
-| Setting | Default | Why |
+Admin JSPs are precompiled by `jetty-ee8-jspc-maven-plugin` (EE8, not EE10 — Openfire 5 runs
+Jetty 12's EE8 layer, which keeps `javax.servlet`). Openfire's `PluginServlet` never compiles JSPs
+at runtime; it only serves pages registered in `web/WEB-INF/web.xml`, so the **merged** web.xml the
+jspc plugin writes to `target/` is what the assembly ships — not the source one.
+
+## Install
+
+Copy `samessage.jar` into the Openfire plugins directory (default `/var/lib/openfire/plugins`).
+Openfire hot-loads it — no restart needed.
+
+The plugin ships **disabled**, so pushing it to a whole fleet is inert; only the server with an
+interface on the mesh should ever join the multicast groups.
+
+```bash
+./deploy.sh             # build + push + verify the reload
+./deploy.sh --no-build  # redeploy the jar already in target/
+```
+
+> `deploy.sh` is environment-specific (one target host, container name, credentials in `.ssh_pass`)
+> — adapt it before use.
+
+## Quick start
+
+1. **Deploy** the plugin and open **Group Chat → ATAK Bridge**.
+2. **Switch it on**: tick *Run the bridge on this server*, set the network interface, save. The
+   status panel should say "Listening on the mesh", and mesh contacts should start appearing within
+   a beacon interval.
+3. **Bind a room**: **Group Chat → Room Summary → (pick a room) → ATAK Bridge**. Choose the ATAK
+   conversation — `All Chat Rooms` for the broadcast everyone sees, or a team name for that team's
+   chat. The field offers the teams currently seen on the mesh.
+4. *Optional* — **Group Chat → ATAK Bridge Defaults**: naming rules like `cyan-*=Cyan` bridge rooms
+   automatically as they are created.
+5. *Optional* — turn on [contact lists](#mesh-operators-in-contact-lists) and
+   [one-to-one chat](#one-to-one-chat-with-operators). Both ship off, and one-to-one chat needs a
+   second switch before operators can reply.
+
+The in-console **readme** ([`src/main/resources/readme.html`](src/main/resources/readme.html)) has
+the same material written for an administrator rather than a maintainer.
+
+---
+
+## Admin console reference
+
+| Page | Where | What it does |
 |---|---|---|
-| Wire format | Negotiate | Protobuf is ~⅓ the size of XML. Negotiation drops to XML if any peer needs it — one legacy client forces the whole segment down, which is what the protocol specifies. |
-| Outbound limit | 60/min | A busy room outruns a radio link. Excess is **dropped, not queued** — a tactical message delivered minutes late is worse than not delivered. |
-| Contact grace | 60 s | Added to each beacon's own expiry, so one lost packet does not make someone flicker out of the room roster. |
-| Multicast TTL | 1 | Local segment, matching ATAK. Raise only if the mesh routes multicast between subnets. |
+| **ATAK Bridge** | Group Chat → *Settings* | Master switch, interface, multicast groups and ports, wire-format and rate settings, contact-list and one-to-one switches. Live status: bridge state, per-channel received/undecodable/sent/errors, ingress and egress drop reasons with the reason for each, negotiated TAK version and peer count, contacts on the mesh, and the `openfire.xml` block's last read with anything it could not apply. |
+| **ATAK Bridge Defaults** | Group Chat → *Settings* | Glob rules mapping room names to ATAK conversations, applied at room creation. First match wins. |
+| **ATAK Bridge** *(per room)* | Group Chat → Room Summary → a room | Bind this room: enable, ATAK conversation, message flow (both ways / in only / out only), whether mesh contacts appear in the occupant list, and a per-room outbound limit. Also unbinds. |
+
+All three pages are CSRF-protected through the plugin descriptor's `<csrfProtectionEnabled>`.
+
+---
+
+## Mesh operators in contact lists
+
+Switch on *Show mesh operators in users' contact lists* and each operator currently on the air
+appears in ordinary users' rosters, showing as online or offline as they come and go, with their
+ATAK team as their status. Off by default: it writes group membership and changes what every user
+on the server sees.
+
+**Naming.** Operators are named by the **callsign** their client beacons — in contact lists and in
+user cards alike — with *Add after callsign* appended (`-mesh` by default), so BLAZER reads as
+`BLAZER-mesh` and a radio is never mistaken for an account. Empty the field for the callsign alone.
+
+This is what an operator is *called*, not where they are *addressed*. The routing address is
+`<callsign>@mesh.<domain>` with the callsign flattened — "Alpha 1" becomes `alpha-1` — so without a
+name to show, clients display the flattened form. Renaming changes nothing about delivery; the
+component answers `vcard-temp` and registers a `UserNameProvider` for its domain, which is what a
+contact list and a user card actually read.
+
+**How the sharing works.** Through Openfire's own Contact List (Roster) Sharing. The plugin owns one
+group — `ATAK Mesh` by default — and keeps its membership equal to exactly the operators on the air.
+Nothing per-user is persisted: a roster item that exists *only* because of a shared group is built
+in memory, so when an operator goes off the air they leave every contact list with nothing left
+behind. `RosterManager` is a `GroupEventListener`, so contacts appear and disappear live with no
+reconnect. The group is swept on start and on stop, because membership is real database state and a
+bridge that died without emptying it would leave contacts in every roster indefinitely.
+
+### With LDAP or Active Directory
+
+**No AD object is ever created or modified.** Your LDAP groups go in *Visible to*, which decides
+*who sees* the mesh operators — they are the **audience**, not the container. The operators
+themselves live in the plugin's own group.
+
+That group has to live in Openfire's own database, so on a server whose groups come from LDAP the
+group provider is read-only and nothing can be created — the settings page says so rather than the
+feature quietly doing nothing. Chain a writable provider behind the LDAP one under **Server →
+Server Manager → System Properties**:
+
+| Property | Value |
+|---|---|
+| `provider.group.className` | `org.jivesoftware.openfire.group.HybridGroupProvider` |
+| `hybridGroupProvider.primaryProvider.className` | whatever `provider.group.className` was — e.g. `org.jivesoftware.openfire.ldap.LdapGroupProvider` |
+| `hybridGroupProvider.secondaryProvider.className` | `org.jivesoftware.openfire.group.DefaultGroupProvider` |
+
+Openfire then looks each group up in LDAP first and falls back to its own database, so existing
+groups behave exactly as before and a group that exists in neither — which is what `ATAK Mesh` is —
+is created in the database. Set the primary provider to the class that was there before, or the
+existing groups stop resolving.
+
+The same three settings can be written into `conf/openfire.xml`, which is what you want for a
+server built from a template:
+
+```xml
+<jive>
+  <provider>
+    <group><className>org.jivesoftware.openfire.group.HybridGroupProvider</className></group>
+  </provider>
+  <hybridGroupProvider>
+    <primaryProvider><className>org.jivesoftware.openfire.ldap.LdapGroupProvider</className></primaryProvider>
+    <secondaryProvider><className>org.jivesoftware.openfire.group.DefaultGroupProvider</className></secondaryProvider>
+  </hybridGroupProvider>
+</jive>
+```
+
+**One caveat, and it decides whether this works.** Openfire reads settings from its database, not
+from this file. Each one is copied out of the file into the database once, the first time it is
+registered, and *only if the database does not already have it*. So the XML above takes effect on a
+server that has never had these settings — a fresh install or a rebuilt one — and is silently
+ignored on a server where they are already set, which includes any server whose LDAP was configured
+through the setup wizard. On an existing server, use the System Properties page.
+
+---
+
+## One-to-one chat with operators
+
+Turn on *Allow one-to-one chat with mesh operators* and any user can message an operator privately,
+with no room binding involved. Off by default: a room has a binding an admin chose, but a direct
+message needs no configuration at all, so this gives every user on the server their own route onto
+a shared radio segment. The server-wide outbound rate limit still applies.
+
+### The two directions do not use the same transport
+
+This asymmetry is the whole of the feature's setup, and it is not obvious until you watch it fail.
+
+| Direction | How it travels |
+|---|---|
+| user → operator | A **directed GeoChat** on the GeoChat multicast group: `marti/dest` names the operator's callsign and `chatgrp` names both parties. |
+| operator → user | **Not** its mirror. ATAK looks the correspondent up in its contact list, reads the `endpoint` their situational-awareness beacon advertised, and opens a **TCP connection straight to it**. |
+
+That has two consequences, and both are handled by the second switch, *Announce chatting users on
+the mesh*:
+
+- **ATAK will not open a private conversation with a UID it has never seen beacon.** A team
+  conversation exists because the team does, which is why bridged rooms work with no setup at all;
+  a private conversation is with a *person*, and a person ATAK has never heard of is not one. So
+  XMPP users are announced as ATAK contacts (`a-f-G-U-C`) — but only while a conversation is live,
+  and dropped once it goes quiet, so the radio carries traffic in proportion to conversations
+  rather than to the size of the server. Capped at 200 announced users.
+- **The advertised address has to answer.** The plugin listens on **TCP 4242** on the mesh
+  interface and advertises exactly that. Without it every reply is met with a connection reset and
+  the operator sees a message that appears to send and never arrives.
+
+### The unicast listener
+
+| | |
+|---|---|
+| Port | `plugin.samessage.unicastPort`, default **4242** — ATAK's conventional peer-to-peer CoT port |
+| Bind address | the **mesh interface only**, resolved from the same interface setting the multicast transport uses. A wildcard bind would expose a CoT ingestion port on the management network too. |
+| Advertised as | `<bound address>:<port>:tcp`, derived from the socket rather than from a configured hostname, because an operator's client copies it verbatim |
+| Accepts | both wire formats, told apart by the first byte, and **mesh framing over TCP** — which is what ATAK actually sends here (see [the framing note](#the-protocol-as-implemented)) |
+| Limits | 32 concurrent connections, 120 s idle timeout, connection dropped on an undecodable frame (a stream cannot be resynchronised after one) |
+
+The port and what is advertised cannot be separated: changing the property changes where replies are
+expected as well as where they are accepted.
+
+### Two things to know
+
+**Announced users appear on operators' maps.** There is no way around this: only CoT "atoms"
+register as contacts, and every atom is plotted — a chat-typed event carrying the same contact
+detail creates nothing at all. What works instead is the *Team* setting: put announced users on a
+team no operator uses, and each operator hides that team once in ATAK's overlay manager. The markers
+disappear; the contacts, and the conversations, remain. Beacons carry no position, exactly as an
+ATAK client with no GPS fix does, so no coordinates are invented for accounts that have none.
+
+**Two operators using the same callsign are one contact with two resources.** That is faithful:
+GeoChat addresses by callsign and would deliver to both of them anyway.
+
+---
+
+## Declarative config (openfire.xml)
+
+Most of what the admin console offers can also be declared in a `<samessage>` block in Openfire's
+own `conf/openfire.xml`, so a server can be deployed already configured. The block is read when the
+plugin starts, and again whenever **Read the configuration file** is pressed on the settings page.
+
+```xml
+<jive>
+  <samessage enabled="true">
+    <mesh interface="eth1" ttl="8" loopback="false" subdomain="mesh">
+      <sa group="239.2.3.1" port="6969"/>
+      <geochat group="224.10.10.1" port="17012"/>
+    </mesh>
+    <behaviour protocol="auto" egressPerMinute="60" contactGraceSeconds="60"
+               announceSeconds="60" uidPrefix="OPENFIRE" flowTag="Openfire-SAMessage"
+               remarksSource="BAO.F.ATAK"/>
+    <roster sharing="true" group="ATAK Mesh" visibleTo="Ops,Field" directMessages="true"
+            nicknameSuffix="-mesh"/>
+    <defaults direction="BOTH" occupants="true">
+      <rule pattern="cyan-*" chatroom="Cyan"/>
+      <rule pattern="mesh-*" chatroom="All Chat Rooms"/>
+    </defaults>
+    <rooms>
+      <room jid="ops@conference.example.org" chatroom="All Chat Rooms"
+            enabled="true" direction="BOTH" occupants="true" egressPerMinute="0"/>
+    </rooms>
+  </samessage>
+</jive>
+```
+
+The file is only ever **read, never written**. What it declares is applied to the ordinary settings,
+so it shows up in the admin console and can be changed there afterwards — until the file is read
+again. Every element and attribute is optional: anything the file does not mention keeps the value
+it already had, and configuration that exists on the server but not in the file is never removed. A
+partial block is a partial override, not a reset.
+
+Two things behave differently, both on purpose. A `<defaults>` containing any `<rule>` **replaces**
+the whole rule list, because first match wins and merging two ordered lists has no sensible meaning;
+a `<defaults>` with no rules leaves them alone. And a `<room>` the server has not seen before comes
+up enabled unless it says `enabled="false"` — a room named here need not exist yet, the binding
+waits for it.
+
+Anything the plugin could not use — a misspelled boolean, a room JID that is not one, a number
+outside its allowed range — is skipped, listed on the settings page under *Not applied*, and written
+to `openfire.log`. It never stops the rest of the block from being applied.
+
+> The mesh-presence settings (`meshPresence`, `meshTeam`, `meshRole`, the two announcement
+> timeouts, and `unicastPort`) have no attribute in this block yet; set them as system properties.
+
+---
+
+## Configuration properties
+
+Every setting is a registered `SystemProperty`, so all of them appear under **Server → Server
+Manager → System Properties** with their default, a typed editor, and automatic clean-up on unload.
+The ones marked **UI** also have a field on an admin page.
+
+| Property | Default | | Meaning |
+|---|---|---|---|
+| `plugin.samessage.enabled` | `false` | UI | Master switch. Ships off so the jar is inert on every server but the mesh-connected one. |
+| `plugin.samessage.interface` | *(empty)* | UI | Interface to join the groups on, and to bind and advertise the unicast port from: a name (`eth1`) or an address on it. Empty lets the OS choose, which on a multi-homed host is a coin-flip. |
+| `plugin.samessage.sa.group` | `239.2.3.1` | UI | Situational-awareness multicast group. |
+| `plugin.samessage.sa.port` | `6969` | UI | |
+| `plugin.samessage.chat.group` | `224.10.10.1` | UI | GeoChat multicast group — a different group *and* port from SA. |
+| `plugin.samessage.chat.port` | `17012` | UI | |
+| `plugin.samessage.multicast.ttl` | `8` | UI | Router hops a transmitted CoT may cross (1–255). `1` confines traffic to the local segment and silently drops everything the moment a hop is routed. |
+| `plugin.samessage.multicast.loopback` | `false` | UI | Whether our own transmissions loop back to this host. |
+| `plugin.samessage.protocolVersion` | `auto` | UI | Wire format: `auto` negotiates per the TAK spec, or pin `0` (XML) / `1` (protobuf). |
+| `plugin.samessage.egressMaxPerMinute` | `60` | UI | Outbound chat messages per minute across the whole bridge (1–6000). Excess is **dropped, not queued**. |
+| `plugin.samessage.contactStaleGraceSeconds` | `60` | UI | Grace added to a contact's own CoT `stale` time before it is treated as gone (0–3600), so one lost packet does not make someone flicker out of a room roster. |
+| `plugin.samessage.takControlIntervalSeconds` | `60` | UI | How often the TAK protocol-version announcement is broadcast (10–600). The spec requires at least every 60 s. |
+| `plugin.samessage.uidPrefix` | `OPENFIRE` | UI | Prefix of the synthetic CoT UID minted per XMPP user; doubles as a loop-detection marker. |
+| `plugin.samessage.flowTag` | `Openfire-SAMessage` | UI | Stamped into `<_flow-tags_>` on everything sent — the second, independent way to recognise our own echo. |
+| `plugin.samessage.remarksSourcePrefix` | `BAO.F.ATAK` | UI | Application prefix in `remarks@source` (`<prefix>.<uid>`). |
+| `plugin.samessage.meshSubdomain` | `mesh` | UI | Subdomain the component registers, giving operators a routable address. Changing it changes every mesh contact's JID. |
+| `plugin.samessage.rosterSharing` | `false` | UI | Show mesh operators in users' contact lists. |
+| `plugin.samessage.rosterGroup` | `ATAK Mesh` | UI | The group they are placed in. Owned by the plugin; its membership is rewritten to match the mesh. |
+| `plugin.samessage.rosterVisibleTo` | *(empty)* | UI | Comma-separated groups whose members see the operators; empty means everybody. **LDAP group names go here** and are never modified. |
+| `plugin.samessage.meshNicknameSuffix` | `-mesh` | UI | Added after an operator's callsign wherever Openfire shows their name. Empty for the callsign alone. |
+| `plugin.samessage.directMessages` | `false` | UI | Carry one-to-one chat with operators to and from the radio. |
+| `plugin.samessage.meshPresence` | `false` | UI | Announce chatting users on the mesh as ATAK contacts. Required for operators to reply at all. |
+| `plugin.samessage.meshTeam` | `White` | UI | ATAK team announced users join — one of ATAK's fixed palette. Its real purpose is map hygiene: pick a team no operator uses and they can hide it. |
+| `plugin.samessage.meshRole` | `Team Member` | | Role shown against announced users. Cosmetic, but ATAK expects the attribute. |
+| `plugin.samessage.meshContactStaleSeconds` | `180` | | How long an announced contact stays valid before ATAK expires it (30–3600). Re-announced well inside the window. |
+| `plugin.samessage.meshActiveTtlSeconds` | `900` | | How long after their last private message a user keeps being announced (60–86400). This is what bounds the feature. |
+| `plugin.samessage.unicastPort` | `4242` | | TCP port direct CoT is accepted on **and** advertised as. The two uses cannot be separated. |
+
+---
+
+## Security
+
+Every path that puts traffic on the radio, or changes what users see, ships **off**. The controls at
+a glance:
+
+| Control | What it enforces |
+|---|---|
+| **Ships disabled** | The master switch is off, so deploying to a whole fleet is inert. Only the mesh-connected server ever joins the groups. |
+| **Every outward path is opt-in** | `rosterSharing`, `directMessages` and `meshPresence` are independently off by default — contact lists, private chat, and beaconing users onto the air are three separate decisions. |
+| **Rooms are opt-in, per room** | Mesh traffic only reaches a room an admin bound, in the direction they chose. |
+| **Bounded outbound** | A global rate limit plus an optional per-room one; excess is dropped rather than queued, so a busy room cannot monopolise the link. |
+| **Unicast port is not wildcard-bound** | It binds the mesh interface's address only, so a CoT ingestion port is never exposed on the management network. 32 concurrent connections, 120 s idle timeout, and a connection is dropped on the first undecodable frame. |
+| **Bounded announcements** | At most 200 users announced, only while actually in a conversation, each expiring on its own TTL. The account directory is never beaconed. |
+| **Loop prevention** | Own-UID prefix, `<_flow-tags_>` marker, and recently-seen UID suppression — any one of which stops an echo. |
+| **Nothing written to LDAP/AD** | The plugin's own group holds the contacts; LDAP groups are named only as the *audience*. The group provider is left exactly as configured. |
+| **Nothing persisted per user** | Shared-group roster items live in memory, so a contact going off the air leaves nothing behind in anyone's stored roster. |
+| **Admin CSRF** | `<csrfProtectionEnabled>` in the plugin descriptor; `PluginServlet` checks the token before it dispatches to any of the three JSPs. |
+| **Unknown detail preserved, not executed** | Unrecognised CoT detail XML is carried verbatim through a decode/encode round trip; nothing in it is interpreted. |
+
+---
+
+## How it works
+
+**Inbound**
+
+```
+                       ATAK / WinTAK on the radio mesh
+   ┌────────────────────────┬─────────────────────────┬────────────────────────┐
+   │ UDP 239.2.3.1:6969     │ UDP 224.10.10.1:17012   │ TCP :4242              │
+   │ situational awareness  │ GeoChat                 │ direct replies         │
+   ▼                        ▼                         ▼
+   └──── MulticastTransport (join / send) ────┘   UnicastCotServer (accept)
+                        │                                 │
+                        └───────────► TakFrame ◄──────────┘
+                             0xbf? → protobuf : XML
+                                      │
+              ┌───────────────────────┼───────────────────────┐
+              ▼                       ▼                       ▼
+     MeshContactRegistry        GeoChatIngress        DirectMessageBridge
+     who is on the air:         b-t-f → the room      b-t-f naming one of
+     callsign, team, expiry     bound to that         our synthetic UIDs
+              │                 conversation                  │
+    ┌─────────┴─────────┐               │                     │
+    ▼                   ▼               ▼                     ▼
+MeshRosterGroup   MeshPresenceBridge   MucInjector      1:1 chat message,
+contact lists     room occupants       ────────────────────────────────────
+                                       both delivered through MeshComponent,
+                                       which owns mesh.<domain>
+```
+
+**Outbound**
+
+```
+room message ──► GeoChatEgress ─────────────► b-t-f ─────► GeoChat multicast
+1:1 message  ──► GeoChatEgress.sendDirect ──► b-t-f + marti/dest ──┘
+XMPP user    ──► MeshContactBeacon ─────────► a-f-G-U-C ──► SA multicast
+```
+
+**Identity.** An XMPP user appears on the mesh as a chat-only contact: a stable synthetic CoT UID
+(`OPENFIRE.<12 hex of sha-256(bare JID)>`) with their MUC nickname as the callsign. The UID is
+derived, not random, because ATAK correlates contacts by UID — a user whose identity changed on
+every restart would fragment into many contacts in every operator's client. It is also what makes
+the reverse direction work: an inbound GeoChat naming that UID in `chatgrp` or `__chat@id` resolves
+straight back to the user, so a rename or a nickname change never breaks a conversation.
+
+Position beacons are emitted only for users actually in a private conversation, and only when
+*Announce chatting users on the mesh* is on. Without it, XMPP users cost no recurring radio
+bandwidth and appear on nobody's map.
+
+**Mesh operators** are addressed as `<callsign>@mesh.<domain>` and displayed by their callsign. They
+are real MUC occupants, real roster contacts, and answer `vcard-temp` — all built from the beacons
+the plugin is already receiving, which costs nothing extra on the wire.
 
 ---
 
 ## The protocol, as implemented
 
-Researched from primary sources (ATAK-CIV `takproto/README.md` and `commoncommo/core/impl/protobuf/*.proto`,
-takproto.readthedocs.io, real captures published by FreeTAKServer and meshtastic/TAKPacket-SDK).
-**Not yet confirmed against a capture from this deployment's own clients** — see *Status* below.
+Researched from primary sources (ATAK-CIV `takproto/README.md` and
+`commoncommo/core/impl/protobuf/*.proto`, takproto.readthedocs.io, real captures published by
+FreeTAKServer and meshtastic/TAKPacket-SDK), and since confirmed against live ATAK/WinTAK clients —
+see [Status](#status).
 
 | | |
 |---|---|
 | SA / position multicast | `239.2.3.1:6969` |
 | GeoChat multicast | `224.10.10.1:17012` — a different group *and* port |
+| Direct CoT | TCP `4242`, inbound only |
 | Format detection | first byte `0xbf` → TAK frame, else XML (`0xbf` is never a valid leading UTF-8 byte) |
-| Mesh framing | `0xbf <version varint> 0xbf <TakMessage>` |
-| Stream framing | `0xbf <length varint> <TakMessage>` — TCP only; recognised and reported, not produced |
+| Mesh framing | `0xbf <version varint> 0xbf <TakMessage>` — **UDP multicast *and* TCP peer-to-peer** |
+| Stream framing | `0xbf <length varint> <TakMessage>` — TAK **Server** connections; decoded, never produced |
 | GeoChat type | `b-t-f`; receipts `b-t-f-d` (delivered), `b-t-f-r` (read), both ignored |
+| Contact type | `a-f-G-U-C` — friendly ground unit, the only family ATAK accepts as a contact |
 | Version negotiation | broadcast `TakControl` ≥ every 60 s; transmit at the highest version *all* peers support, else XML. A zero in either version field means version **1**, not 0. |
+
+**Transport does not decide layout.** The tempting assumption — multicast means mesh framing, TCP
+means stream framing — is wrong, and was a real bug: an ATAK client answering a private message
+opens a TCP connection and writes a **mesh**-framed event. The two are told apart by the byte
+*after* the varint: a second `0xbf` means the varint was a version, anything else means it was a
+length. Mesh framing carries no length, so on a stream it runs to EOF, which is well defined because
+ATAK opens a connection, writes one event, and closes.
 
 ### The detail split
 
 Protobuf models only six children of `<detail>` as typed messages — `contact`, `__group`,
 `precisionlocation`, `status`, `takv`, `track`. Everything else travels as `xmlDetail`, an opaque
-XML fragment, and **all of GeoChat's payload lands there** (`__chat`, `chatgrp`, `remarks`,
-`marti`, `link`). So chat looks identical whichever wire format carried it, which is why the codec
-normalises everything to a dom4j `<detail>` tree and the bridge above it never has to care.
+XML fragment, and **all of GeoChat's payload lands there** (`__chat`, `chatgrp`, `remarks`, `marti`,
+`link`). So chat looks identical whichever wire format carried it, which is why the codec normalises
+everything to a dom4j `<detail>` tree and the bridge above it never has to care.
 
 The conversion rule is all-or-nothing, and this implementation follows it literally: an element is
 converted to its typed message only if it appears exactly once, has no children, and carries no
@@ -133,58 +489,65 @@ unknown detail child survive a decode/encode round trip untouched.
 
 ---
 
-## Building
-
-```bash
-mvn package         # → target/samessage.jar (the Openfire plugin archive)
-mvn test            # 61 tests, no server required
-mvn -o clean package    # must also pass: offline builds are a supported path
-./deploy.sh         # build + push + verify the reload on every server
-./deploy.sh --only 192.0.2.1   # just one host
-```
-
-There is deliberately **no bundled runtime dependency** — in particular no `protobuf-java`.
-Openfire's own POM excludes `com.google.protobuf:protobuf-java`, so it is not on the server
-classloader and would have to be shipped in `lib/` along with a protoc binary in the build. The TAK
-schema is ten flat proto3 messages of strings, doubles and varints, so
-[`ProtoWire`](src/main/java/com/igniterealtime/openfire/plugin/samessage/cot/ProtoWire.java) and
-[`TakProtobuf`](src/main/java/com/igniterealtime/openfire/plugin/samessage/cot/TakProtobuf.java)
-decode it directly. That keeps offline builds working and the plugin jar at ~115 KB.
-
-Admin JSPs are precompiled by `jetty-ee8-jspc-maven-plugin` (EE8, not EE10 — Openfire 5 runs
-Jetty 12's EE8 layer, which keeps `javax.servlet`). Openfire's `PluginServlet` never compiles JSPs
-at runtime; it only serves pages registered in `web/WEB-INF/web.xml`, so the **merged** web.xml the
-jspc plugin writes to `target/` is what the assembly ships — not the source one.
-
-### Layout
+## Project layout
 
 ```
 src/main/java/.../samessage/
   SAMessagePlugin, SAMessageManager      lifecycle + wiring
   SAMessageProperties                    SystemProperty registry
+  SAMessageFileConfig                    the <samessage> block in openfire.xml
   RoomBinding, RoomBindingStore          which room follows which ATAK conversation
   RoomDefaults                           naming rules applied at room creation
   MucEventBridge                         the single MUCEventListener
   cot/                                   CoT model, XML codec, protobuf codec, framing, GeoChat
-  net/                                   multicast transport, protocol negotiation
-  mesh/                                  contact registry
-  bridge/                                ingress, egress, MUC injection, loop guard, rate limiter
+    TakFrame                             mesh / stream / XML framing, both transports
+    ProtoWire, TakProtobuf               protobuf without protobuf-java
+  net/
+    MulticastTransport                   join / send, one socket per group
+    UnicastCotServer                     TCP 4242, where operators' replies arrive
+    ProtocolNegotiator                   TakControl, version selection
+  mesh/                                  contact registry and expiry
+  bridge/
+    GeoChatIngress, GeoChatEgress        room traffic, both directions
+    DirectMessageBridge                  one-to-one chat, both directions
+    MeshComponent                        the mesh.<domain> XMPP component
+    MeshRosterGroup                      the shared group behind contact lists
+    MeshContactBeacon                    announces XMPP users onto the mesh
+    MeshPresenceBridge, MucInjector      who occupies which room, and the mechanics
+    LoopGuard, RateLimiter               echo suppression, load shedding
+src/main/resources/
+  plugin.xml                             Openfire plugin descriptor
+  readme.html                            in-console usage documentation
+  samessage_i18n.properties              property descriptions (PropertyBundleTest enforces them)
 src/main/webapp/                         three admin console JSPs
-src/test/java/                           61 tests
+src/test/java/                           147 tests, no server required
 ```
 
 ---
 
 ## Status
 
-Working and fully tested offline; **not yet run against real ATAK clients.** Two things to settle
-against a packet capture between two real ATAK/WinTAK clients:
+Working, and **confirmed against real ATAK/WinTAK clients** on the deployment this was built for:
+multicast defaults, protobuf mesh framing, bridged rooms, contact lists, and one-to-one chat in both
+directions. The reply path in particular was found broken against a live client and fixed in 0.2.3 —
+ATAK answers a private message with mesh framing over TCP, not the stream framing a TCP connection
+suggests.
 
-1. **Multicast defaults** — confirm this deployment's clients really use `239.2.3.1:6969` and
-   `224.10.10.1:17012`, and whether they send protobuf or XML.
-2. **`remarks@source`** — outbound messages currently use `BAO.F.ATAK.<uid>`, chosen for maximum
-   compatibility on the theory that the UID already identifies us unambiguously. Worth confirming
-   how ATAK actually parses that field.
+Open items:
+
+1. **`remarks@source`** — outbound messages use `BAO.F.ATAK.<uid>`, chosen for maximum compatibility
+   on the theory that the UID already identifies us unambiguously. Still not confirmed against how
+   ATAK parses the field.
+2. **Contact lists on an LDAP-backed server** need `HybridGroupProvider` chained in before the
+   plugin's group can be created; until then the settings page reports it rather than failing
+   silently. See [With LDAP or Active Directory](#with-ldap-or-active-directory).
+3. **Mesh-presence settings are not yet declarable** in the `openfire.xml` block.
 
 The codec preserves unknown detail XML verbatim rather than dropping it, so version drift between
 ATAK builds degrades gracefully rather than losing data.
+
+---
+
+## License
+
+Apache License 2.0.

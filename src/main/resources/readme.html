@@ -24,10 +24,21 @@
 
 <h2>Defaults</h2>
 <table border="1" cellpadding="4" cellspacing="0">
-    <tr><th>Traffic</th><th>Group</th><th>Port</th></tr>
-    <tr><td>Situational awareness (position reports)</td><td>239.2.3.1</td><td>6969</td></tr>
-    <tr><td>GeoChat</td><td>224.10.10.1</td><td>17012</td></tr>
+    <tr><th>Traffic</th><th>Where</th><th>Port</th></tr>
+    <tr><td>Situational awareness (position reports)</td><td>239.2.3.1, UDP multicast</td><td>6969</td></tr>
+    <tr><td>GeoChat</td><td>224.10.10.1, UDP multicast</td><td>17012</td></tr>
+    <tr>
+        <td>Replies to one-to-one chat</td>
+        <td>the mesh interface, TCP &mdash; inbound only</td>
+        <td>4242</td>
+    </tr>
 </table>
+
+<p>
+    The TCP port is only used by <em>One-to-one chat with operators</em> below, and is bound on the
+    mesh interface alone rather than on every address, so no CoT is ever accepted on the management
+    network.
+</p>
 
 <h2>Requirements</h2>
 <ul>
@@ -194,7 +205,7 @@
 <h2>Configuring from a file</h2>
 
 <p>
-    Everything the admin console offers can also be declared in a <code>&lt;samessage&gt;</code>
+    Most of what the admin console offers can also be declared in a <code>&lt;samessage&gt;</code>
     block in Openfire's own <code>conf/openfire.xml</code>, so a server can be deployed already
     configured. The block is read when the plugin starts, and again whenever <em>Read the
     configuration file</em> is pressed on the <em>ATAK Bridge</em> settings page.
@@ -247,6 +258,15 @@
     number outside its allowed range &mdash; is skipped, listed on the settings page under
     <em>Not applied</em>, and written to <code>openfire.log</code>. It never stops the rest of the
     block from being applied.
+</p>
+
+<p>
+    One group of settings has no attribute here yet: <em>Announce chatting users on the mesh</em>,
+    the team and role announced users are given, the two announcement timeouts, and the TCP port
+    replies arrive on. Set those under <em>Server &rarr; Server Manager &rarr; System
+    Properties</em>, as <code>plugin.samessage.meshPresence</code>,
+    <code>meshTeam</code>, <code>meshRole</code>, <code>meshContactStaleSeconds</code>,
+    <code>meshActiveTtlSeconds</code> and <code>unicastPort</code>.
 </p>
 
 </body>
