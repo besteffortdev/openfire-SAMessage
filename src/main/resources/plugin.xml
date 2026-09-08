@@ -19,6 +19,13 @@
     -->
     <version>${project.version}</version>
     <date>09/06/2026</date>
+    <!--
+        The Plugins page turns this into the link on the plugin's row. It points at the public
+        GitHub mirror rather than the GitLab origin: the mirror is the copy an administrator
+        reading this from a deployed server can actually open, and the origin's host name is one
+        of the things the mirror exists to keep out of a shipped jar.
+    -->
+    <url>https://github.com/besteffortdev/openfire-SAMessage</url>
     <minServerVersion>5.0.5</minServerVersion>
     <licenseType>apache</licenseType>
 
