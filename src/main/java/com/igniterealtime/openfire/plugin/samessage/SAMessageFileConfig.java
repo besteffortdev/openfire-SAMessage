@@ -40,11 +40,15 @@ import java.util.function.Predicate;
  *     <mesh interface="eth1" ttl="8" loopback="false" subdomain="mesh">
  *       <sa group="239.2.3.1" port="6969"/>
  *       <geochat group="224.10.10.1" port="17012"/>
+ *       <unicast port="4242"/>
  *     </mesh>
  *     <behaviour protocol="auto" egressPerMinute="60" contactGraceSeconds="60"
  *                announceSeconds="60" uidPrefix="OPENFIRE" flowTag="Openfire-SAMessage"
  *                remarksSource="BAO.F.ATAK"/>
- *     <roster sharing="true" group="ATAK Mesh" visibleTo="Ops,Field" directMessages="true"/>
+ *     <roster sharing="true" group="ATAK Mesh" visibleTo="Ops,Field" directMessages="true"
+ *             nicknameSuffix="-mesh"/>
+ *     <presence announce="true" team="White" role="Team Member"
+ *               staleSeconds="180" activeTtlSeconds="900"/>
  *     <defaults direction="BOTH" occupants="true">
  *       <rule pattern="cyan-*" chatroom="Cyan"/>
  *       <rule pattern="mesh-*" chatroom="All Chat Rooms"/>
@@ -88,6 +92,14 @@ public class SAMessageFileConfig {
 
     private static final Predicate<String> PROTOCOL =
         v -> v.equalsIgnoreCase("auto") || v.equals("0") || v.equals("1");
+
+    /**
+     * ATAK's fixed team palette, in the client's own spelling. Not configurable and not extensible:
+     * a client matches an incoming {@code __group} name against exactly these and ignores anything
+     * else, so this list is a fact about ATAK rather than a policy of ours.
+     */
+    static final List<String> ATAK_TEAMS = List.of("White", "Yellow", "Orange", "Magenta", "Red",
+        "Maroon", "Purple", "Dark Blue", "Blue", "Cyan", "Teal", "Green", "Dark Green", "Brown");
 
     /** What one pass over the file did. Rendered on the settings page, so every field is public. */
     public record IngestResult(boolean blockPresent, int settingsUpdated, int rulesUpdated,
@@ -168,7 +180,8 @@ public class SAMessageFileConfig {
         int settings = applyBool(root, "enabled", SAMessageProperties.ENABLED, warnings)
             + applyMesh(root.element("mesh"), warnings)
             + applyBehaviour(root.element("behaviour"), warnings)
-            + applyRoster(root.element("roster"), warnings);
+            + applyRoster(root.element("roster"), warnings)
+            + applyPresence(root.element("presence"), warnings);
 
         int rules = applyDefaults(manager, root.element("defaults"), warnings);
 
@@ -201,7 +214,15 @@ public class SAMessageFileConfig {
 
     // ── sections ────────────────────────────────────────────────────────────────
 
-    /** {@code <mesh interface ttl loopback subdomain>} with {@code <sa>} and {@code <geochat>}. */
+    /**
+     * {@code <mesh interface ttl loopback subdomain>} with {@code <sa>}, {@code <geochat>} and
+     * {@code <unicast>}.
+     *
+     * <p>The three children are the three sockets the bridge opens, which is why the unicast port
+     * is declared here and not beside the one-to-one chat settings that give it a purpose: an admin
+     * looking for a port number looks at the transport. It has no {@code group} because it is not a
+     * multicast socket — it binds the address the {@code interface} attribute resolves to.</p>
+     */
     private int applyMesh(Element mesh, List<String> warnings) {
         if (mesh == null) return 0;
 
@@ -224,7 +245,68 @@ public class SAMessageFileConfig {
                 "a multicast address", warnings);
             updated += applyInt(chat, "port", SAMessageProperties.CHAT_PORT, warnings);
         }
+        Element unicast = mesh.element("unicast");
+        if (unicast != null) {
+            updated += applyInt(unicast, "port", SAMessageProperties.UNICAST_PORT, warnings);
+        }
         return updated;
+    }
+
+    /**
+     * {@code <presence>} — whether XMPP users are announced onto the mesh as ATAK contacts, and
+     * under what identity.
+     *
+     * <p>Separate from {@code <roster>} because it is the opposite direction: {@code <roster>}
+     * decides how the mesh appears inside Openfire, this decides how Openfire appears on the mesh.
+     * {@code directMessages} stays in {@code <roster>} where it has been since 0.1.6, rather than
+     * moving here to sit beside the switch it depends on — a file written against the old spelling
+     * has to keep working, and one setting readable from two places is worse than one in a slightly
+     * odd place.</p>
+     *
+     * <p>{@code announce} rather than {@code enabled} deliberately: it is the admin console's own
+     * wording, and it says what actually happens, which is that this server starts transmitting
+     * beacons for its users.</p>
+     */
+    private int applyPresence(Element presence, List<String> warnings) {
+        if (presence == null) return 0;
+
+        return applyBool(presence, "announce", SAMessageProperties.MESH_PRESENCE, warnings)
+            + applyTeam(presence, warnings)
+            + applyString(presence, "role", SAMessageProperties.MESH_ROLE, NOT_EMPTY,
+                "a non-empty role", warnings)
+            + applyInt(presence, "staleSeconds",
+                SAMessageProperties.MESH_CONTACT_STALE_SECONDS, warnings)
+            + applyInt(presence, "activeTtlSeconds",
+                SAMessageProperties.MESH_ACTIVE_TTL_SECONDS, warnings);
+    }
+
+    /**
+     * {@code team}, which is the one attribute here that fails silently on the far side.
+     *
+     * <p>ATAK matches the team against a fixed palette and ignores anything else outright, so a
+     * value this file accepted verbatim would leave announced users on no team at all — and the
+     * whole reason the setting exists is that an operator hides that team in the overlay manager to
+     * get the contacts without the map markers. A misspelling would therefore not look like a
+     * misspelling; it would look like the feature not working.</p>
+     *
+     * <p>So the value is matched against the palette and stored in the palette's own spelling.
+     * Canonicalising rather than refusing a case mismatch follows {@link #roomJid}: the intent of
+     * {@code team="cyan"} is not in doubt, and storing it as written would be a silent failure of
+     * exactly the kind this method exists to prevent.</p>
+     */
+    private int applyTeam(Element presence, List<String> warnings) {
+        String raw = presence.attributeValue("team");
+        if (raw == null) return 0;
+
+        String declared = team(raw);
+        if (declared == null) {
+            warn(warnings, describe(presence, "team", raw) + " is not one of ATAK's teams ("
+                + String.join(", ", ATAK_TEAMS) + "), ignored");
+            return 0;
+        }
+        if (declared.equals(SAMessageProperties.MESH_TEAM.getValue())) return 0;
+        SAMessageProperties.MESH_TEAM.setValue(declared);
+        return 1;
     }
 
     /** {@code <behaviour>} — the settings that shape traffic rather than the connection. */
@@ -511,6 +593,22 @@ public class SAMessageFileConfig {
         } catch (IllegalArgumentException notAJid) {
             return null;
         }
+    }
+
+    /**
+     * A declared team in ATAK's own spelling, or null if it names no team at all.
+     *
+     * <p>Case-insensitive because the palette is a set of colour names an admin will reasonably
+     * write in lower case, and returning the canonical spelling is what keeps that from being a
+     * silent failure on the client.</p>
+     */
+    static String team(String raw) {
+        if (raw == null) return null;
+        String declared = raw.strip();
+        for (String known : ATAK_TEAMS) {
+            if (known.equalsIgnoreCase(declared)) return known;
+        }
+        return null;
     }
 
     /** A declared direction, accepting {@code mesh-to-xmpp} as well as {@code MESH_TO_XMPP}. */

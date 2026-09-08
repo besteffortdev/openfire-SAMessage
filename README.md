@@ -91,7 +91,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 
 ```bash
 mvn package             # → target/samessage.jar (the Openfire plugin archive, ~180 KB)
-mvn test                # 147 tests, no server required
+mvn test                # 150 tests, no server required
 mvn -o clean package    # must also pass: offline builds are a supported path
 ```
 
@@ -285,9 +285,10 @@ GeoChat addresses by callsign and would deliver to both of them anyway.
 
 ## Declarative config (openfire.xml)
 
-Most of what the admin console offers can also be declared in a `<samessage>` block in Openfire's
-own `conf/openfire.xml`, so a server can be deployed already configured. The block is read when the
-plugin starts, and again whenever **Read the configuration file** is pressed on the settings page.
+Every setting — including the handful the admin console has no field for — can be declared in a
+`<samessage>` block in Openfire's own `conf/openfire.xml`, so a server can be deployed already
+configured. The block is read when the plugin starts, and again whenever **Read the configuration
+file** is pressed on the settings page.
 
 ```xml
 <jive>
@@ -295,12 +296,15 @@ plugin starts, and again whenever **Read the configuration file** is pressed on 
     <mesh interface="eth1" ttl="8" loopback="false" subdomain="mesh">
       <sa group="239.2.3.1" port="6969"/>
       <geochat group="224.10.10.1" port="17012"/>
+      <unicast port="4242"/>
     </mesh>
     <behaviour protocol="auto" egressPerMinute="60" contactGraceSeconds="60"
                announceSeconds="60" uidPrefix="OPENFIRE" flowTag="Openfire-SAMessage"
                remarksSource="BAO.F.ATAK"/>
     <roster sharing="true" group="ATAK Mesh" visibleTo="Ops,Field" directMessages="true"
             nicknameSuffix="-mesh"/>
+    <presence announce="true" team="White" role="Team Member"
+              staleSeconds="180" activeTtlSeconds="900"/>
     <defaults direction="BOTH" occupants="true">
       <rule pattern="cyan-*" chatroom="Cyan"/>
       <rule pattern="mesh-*" chatroom="All Chat Rooms"/>
@@ -329,16 +333,27 @@ Anything the plugin could not use — a misspelled boolean, a room JID that is n
 outside its allowed range — is skipped, listed on the settings page under *Not applied*, and written
 to `openfire.log`. It never stops the rest of the block from being applied.
 
-> The mesh-presence settings (`meshPresence`, `meshTeam`, `meshRole`, the two announcement
-> timeouts, and `unicastPort`) have no attribute in this block yet; set them as system properties.
+| Element | Covers |
+|---|---|
+| `<mesh>` | The three sockets and the component subdomain. `<unicast>` is the TCP reply port; it has no `group` because it binds whatever `interface` resolves to rather than joining anything. |
+| `<behaviour>` | Wire format, rate limit, and the identity markers stamped on outbound traffic. `announceSeconds` here is the TAK protocol-version broadcast, not contact announcement. |
+| `<roster>` | *Contact lists* — how the mesh appears inside Openfire. Carries `directMessages` too, which has lived there since it was added. `visibleTo=""` is meaningful (everybody) and different from unset. |
+| `<presence>` | The other direction — how this server appears **on** the mesh: whether users are announced at all, under what team and role, and for how long. |
+| `<defaults>` / `<rooms>` | Room-creation rules and explicit per-room bindings. |
+
+`team` is checked against ATAK's fixed palette and stored in the client's own spelling, so
+`team="dark blue"` is applied as `Dark Blue`. Anything that is not a team is refused rather than
+written through: a client silently ignores a team it does not recognise, which would leave announced
+users on no team at all and nothing for an operator to hide in the overlay manager.
 
 ---
 
 ## Configuration properties
 
 Every setting is a registered `SystemProperty`, so all of them appear under **Server → Server
-Manager → System Properties** with their default, a typed editor, and automatic clean-up on unload.
-The ones marked **UI** also have a field on an admin page.
+Manager → System Properties** with their default, a typed editor, and automatic clean-up on unload,
+and all of them can be declared in the [`<samessage>` block](#declarative-config-openfirexml). The
+ones marked **UI** additionally have a field on an admin page.
 
 | Property | Default | | Meaning |
 |---|---|---|---|
@@ -520,7 +535,7 @@ src/main/resources/
   readme.html                            in-console usage documentation
   samessage_i18n.properties              property descriptions (PropertyBundleTest enforces them)
 src/main/webapp/                         three admin console JSPs
-src/test/java/                           147 tests, no server required
+src/test/java/                           150 tests, no server required
 ```
 
 ---
@@ -541,7 +556,6 @@ Open items:
 2. **Contact lists on an LDAP-backed server** need `HybridGroupProvider` chained in before the
    plugin's group can be created; until then the settings page reports it rather than failing
    silently. See [With LDAP or Active Directory](#with-ldap-or-active-directory).
-3. **Mesh-presence settings are not yet declarable** in the `openfire.xml` block.
 
 The codec preserves unknown detail XML verbatim rather than dropping it, so version drift between
 ATAK builds degrades gracefully rather than losing data.

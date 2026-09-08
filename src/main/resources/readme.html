@@ -205,7 +205,7 @@
 <h2>Configuring from a file</h2>
 
 <p>
-    Most of what the admin console offers can also be declared in a <code>&lt;samessage&gt;</code>
+    Everything the admin console offers can also be declared in a <code>&lt;samessage&gt;</code>
     block in Openfire's own <code>conf/openfire.xml</code>, so a server can be deployed already
     configured. The block is read when the plugin starts, and again whenever <em>Read the
     configuration file</em> is pressed on the <em>ATAK Bridge</em> settings page.
@@ -217,12 +217,15 @@
     &lt;mesh interface="eth1" ttl="8" loopback="false" subdomain="mesh"&gt;
       &lt;sa group="239.2.3.1" port="6969"/&gt;
       &lt;geochat group="224.10.10.1" port="17012"/&gt;
+      &lt;unicast port="4242"/&gt;
     &lt;/mesh&gt;
     &lt;behaviour protocol="auto" egressPerMinute="60" contactGraceSeconds="60"
                announceSeconds="60" uidPrefix="OPENFIRE" flowTag="Openfire-SAMessage"
                remarksSource="BAO.F.ATAK"/&gt;
     &lt;roster sharing="true" group="ATAK Mesh" visibleTo="Ops,Field" directMessages="true"
             nicknameSuffix="-mesh"/&gt;
+    &lt;presence announce="true" team="White" role="Team Member"
+              staleSeconds="180" activeTtlSeconds="900"/&gt;
     &lt;defaults direction="BOTH" occupants="true"&gt;
       &lt;rule pattern="cyan-*" chatroom="Cyan"/&gt;
       &lt;rule pattern="mesh-*" chatroom="All Chat Rooms"/&gt;
@@ -261,12 +264,21 @@
 </p>
 
 <p>
-    One group of settings has no attribute here yet: <em>Announce chatting users on the mesh</em>,
-    the team and role announced users are given, the two announcement timeouts, and the TCP port
-    replies arrive on. Set those under <em>Server &rarr; Server Manager &rarr; System
-    Properties</em>, as <code>plugin.samessage.meshPresence</code>,
-    <code>meshTeam</code>, <code>meshRole</code>, <code>meshContactStaleSeconds</code>,
-    <code>meshActiveTtlSeconds</code> and <code>unicastPort</code>.
+    Two elements map onto the two boxes at the bottom of the settings page.
+    <code>&lt;roster&gt;</code> is <em>Contact lists</em> &mdash; how the mesh appears inside
+    Openfire &mdash; and it carries <code>directMessages</code> as well, because that switch has
+    lived there since it was added. <code>&lt;presence&gt;</code> is the other direction, <em>how
+    this server appears on the mesh</em>: whether users are announced at all, under what team and
+    role, and for how long. <code>&lt;unicast&gt;</code> sits with the other two sockets under
+    <code>&lt;mesh&gt;</code>, since a port is a property of the transport.
+</p>
+
+<p>
+    <code>team</code> is checked against ATAK's fixed palette and stored in the client's own
+    spelling, so <code>team="dark blue"</code> is applied as <em>Dark Blue</em>. Anything that is
+    not a team is refused and listed under <em>Not applied</em> rather than written through &mdash;
+    a client silently ignores a team it does not recognise, which would leave announced users on no
+    team at all and nothing for an operator to hide.
 </p>
 
 </body>

@@ -137,6 +137,41 @@ class SAMessageFileConfigTest {
     }
 
     @Nested
+    @DisplayName("the announced team")
+    class Teams {
+
+        @Test
+        @DisplayName("a team is stored in ATAK's spelling, whatever case it was written in")
+        void canonicalised() {
+            // ATAK matches __group against its palette exactly and ignores anything else, so
+            // passing 'cyan' through verbatim would put announced users on no team at all — and
+            // the team is the only way an operator hides them from the map.
+            assertEquals("Cyan", SAMessageFileConfig.team("cyan"));
+            assertEquals("Cyan", SAMessageFileConfig.team("  CYAN  "));
+            assertEquals("Cyan", SAMessageFileConfig.team("Cyan"));
+        }
+
+        @Test
+        @DisplayName("the two-word teams are not split or collapsed")
+        void twoWordTeams() {
+            assertEquals("Dark Blue", SAMessageFileConfig.team("dark blue"));
+            assertEquals("Dark Green", SAMessageFileConfig.team("Dark Green"));
+            // A tempting normalisation that would break both of them.
+            assertNull(SAMessageFileConfig.team("DarkBlue"));
+        }
+
+        @Test
+        @DisplayName("something that is not a team is refused rather than defaulted")
+        void unknownIsRefused() {
+            // Falling back to White would hide the mistake behind a team that half the palette
+            // uses, which is the one team an admin picking a hiding place must not be given.
+            assertNull(SAMessageFileConfig.team("Chartreuse"));
+            assertNull(SAMessageFileConfig.team(""));
+            assertNull(SAMessageFileConfig.team(null));
+        }
+    }
+
+    @Nested
     @DisplayName("room creation rules")
     class Rules {
 
