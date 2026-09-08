@@ -58,7 +58,10 @@ public class RoomDefaults {
             }
             try {
                 return node.matches(regex.toString());
-            } catch (Exception e) {
+            } catch (java.util.regex.PatternSyntaxException e) {
+                // Every literal is Pattern.quote'd above, so this needs a pattern that survived
+                // quoting to reach here. No match is the safe answer: a rule that cannot be
+                // compiled must not bridge a room by accident.
                 return false;
             }
         }

@@ -1,5 +1,6 @@
 package com.igniterealtime.openfire.plugin.samessage.net;
 
+import com.igniterealtime.openfire.plugin.samessage.LogSafe;
 import com.igniterealtime.openfire.plugin.samessage.cot.CotEvent;
 import com.igniterealtime.openfire.plugin.samessage.cot.GeoChatMessage;
 import com.igniterealtime.openfire.plugin.samessage.cot.TakControl;
@@ -92,7 +93,8 @@ public class ProtocolNegotiator {
         if (control != null) {
             Peer previous = peers.put(uid, new Peer(control, System.currentTimeMillis()));
             if (previous == null || previous.control().maxVersion() != control.maxVersion()) {
-                Log.debug("peer {} announces TAK protocol {}..{}", uid, control.minVersion(), control.maxVersion());
+                Log.debug("peer {} announces TAK protocol {}..{}", LogSafe.text(uid), control.minVersion(),
+                    control.maxVersion());
             }
             return;
         }

@@ -1,5 +1,6 @@
 package com.igniterealtime.openfire.plugin.samessage.bridge;
 
+import com.igniterealtime.openfire.plugin.samessage.LogSafe;
 import com.igniterealtime.openfire.plugin.samessage.SAMessageProperties;
 import com.igniterealtime.openfire.plugin.samessage.cot.GeoChatMessage;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
@@ -126,7 +127,7 @@ public class DirectMessageBridge implements MeshDirectory {
         boolean sent = egress.sendDirect(sender, recipient.uid, recipient.displayName(), body);
         if (sent) {
             toMesh.incrementAndGet();
-            Log.debug("carried a direct message from {} to {}", sender, recipient.displayName());
+            Log.debug("carried a direct message from {} to {}", sender, LogSafe.text(recipient.displayName()));
         }
         return sent;
     }
@@ -165,7 +166,7 @@ public class DirectMessageBridge implements MeshDirectory {
         if (beacon != null) beacon.markActive(recipient);
 
         toXmpp.incrementAndGet();
-        Log.debug("delivered a direct message from {} to {}", message.senderCallsign, recipient);
+        Log.debug("delivered a direct message from {} to {}", LogSafe.text(message.senderCallsign), recipient);
         return true;
     }
 

@@ -1,5 +1,6 @@
 package com.igniterealtime.openfire.plugin.samessage.mesh;
 
+import com.igniterealtime.openfire.plugin.samessage.LogSafe;
 import com.igniterealtime.openfire.plugin.samessage.cot.CotEvent;
 import org.dom4j.Element;
 import org.slf4j.Logger;
@@ -96,7 +97,8 @@ public class MeshContactRegistry {
         } else if (changed(previous[0], contact.callsign) || changed(previous[1], contact.team)) {
             // A callsign or team change matters: it is a rename or a re-tasking, and the room
             // roster has to follow it.
-            Log.debug("mesh contact updated: {} (was {}/{})", contact, previous[0], previous[1]);
+            Log.debug("mesh contact updated: {} (was {}/{})", contact, LogSafe.text(previous[0]),
+                LogSafe.text(previous[1]));
             notifyUpdated(contact, previous[0], previous[1]);
         }
         return contact;
@@ -175,7 +177,7 @@ public class MeshContactRegistry {
                     try {
                         l.onContactExpired(contact);
                     } catch (Exception e) {
-                        Log.warn("listener failed on contact expiry for {}", contact.uid, e);
+                        Log.warn("listener failed on contact expiry for {}", LogSafe.text(contact.uid), e);
                     }
                 }
             }

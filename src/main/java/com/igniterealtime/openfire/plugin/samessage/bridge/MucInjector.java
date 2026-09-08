@@ -1,5 +1,6 @@
 package com.igniterealtime.openfire.plugin.samessage.bridge;
 
+import com.igniterealtime.openfire.plugin.samessage.LogSafe;
 import org.dom4j.Element;
 import org.jivesoftware.openfire.XMPPServer;
 import org.jivesoftware.openfire.muc.MUCOccupant;
@@ -166,11 +167,11 @@ public class MucInjector {
         if (joined == null) {
             // MUC refused it. The reason came back as an error presence to the component, which
             // logs it with the condition — repeating a guess here would only add noise.
-            Log.debug("{} was not admitted to {}", nickname, roomJid);
+            Log.debug("{} was not admitted to {}", LogSafe.text(nickname), roomJid);
             return false;
         }
         if (current == null) {
-            Log.info("mesh contact {} joined {}", joined.getNickname(), roomJid);
+            Log.info("mesh contact {} joined {}", LogSafe.text(joined.getNickname()), roomJid);
         }
         return true;
     }
@@ -192,7 +193,7 @@ public class MucInjector {
         MUCOccupant occupant = room.getOccupantByFullJID(c.jidFor(contactUid, callsign));
         if (occupant == null) return;
         sendLeave(room, occupant);
-        Log.info("mesh contact {} left {}", occupant.getNickname(), roomJid);
+        Log.info("mesh contact {} left {}", LogSafe.text(occupant.getNickname()), roomJid);
     }
 
     /** Withdraws every mesh contact from one room — used when a binding is disabled or removed. */
@@ -303,7 +304,7 @@ public class MucInjector {
         // the send rather than something the caller has to remember.
         if (!announce(roomJid, contactUid, nickname, null)) {
             Log.warn("dropping a message from {} in {}: they could not be admitted to the room",
-                nickname, roomJid);
+                LogSafe.text(nickname), roomJid);
             return false;
         }
 
@@ -314,7 +315,7 @@ public class MucInjector {
         message.setBody(body);
         XMPPServer.getInstance().getPacketRouter().route(message);
 
-        Log.debug("relayed a mesh message from {} into {}", nickname, roomJid);
+        Log.debug("relayed a mesh message from {} into {}", LogSafe.text(nickname), roomJid);
         return true;
     }
 

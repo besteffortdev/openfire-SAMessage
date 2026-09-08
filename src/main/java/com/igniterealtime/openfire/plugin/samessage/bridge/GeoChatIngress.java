@@ -1,5 +1,6 @@
 package com.igniterealtime.openfire.plugin.samessage.bridge;
 
+import com.igniterealtime.openfire.plugin.samessage.LogSafe;
 import com.igniterealtime.openfire.plugin.samessage.RoomBinding;
 import com.igniterealtime.openfire.plugin.samessage.RoomBindingStore;
 import com.igniterealtime.openfire.plugin.samessage.cot.CotEvent;
@@ -63,12 +64,12 @@ public class GeoChatIngress {
 
         if (loopGuard.isOwnTraffic(event)) {
             droppedOwn.incrementAndGet();
-            Log.trace("dropping our own message echoed back: {}", event.uid);
+            Log.trace("dropping our own message echoed back: {}", LogSafe.text(event.uid));
             return false;
         }
         if (loopGuard.isDuplicate(event.uid)) {
             droppedDuplicate.incrementAndGet();
-            Log.trace("dropping duplicate/retransmit: {}", event.uid);
+            Log.trace("dropping duplicate/retransmit: {}", LogSafe.text(event.uid));
             return false;
         }
 
@@ -93,7 +94,7 @@ public class GeoChatIngress {
         if (targets.isEmpty()) {
             droppedUnbound.incrementAndGet();
             Log.debug("no room is bound to ATAK chatroom '{}'; dropping message from {}",
-                message.chatroom, message.senderCallsign);
+                LogSafe.text(message.chatroom), LogSafe.text(message.senderCallsign));
             return false;
         }
 
@@ -108,7 +109,7 @@ public class GeoChatIngress {
         }
         if (any) {
             Log.debug("relayed GeoChat from {} in '{}' to {} room(s)",
-                message.senderCallsign, message.chatroom, targets.size());
+                LogSafe.text(message.senderCallsign), LogSafe.text(message.chatroom), targets.size());
         }
         return any;
     }

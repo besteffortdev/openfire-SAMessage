@@ -22,6 +22,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 - [How it works](#how-it-works)
 - [The protocol, as implemented](#the-protocol-as-implemented)
 - [Project layout](#project-layout)
+- [Code standards](#code-standards)
 - [Status](#status)
 - [License](#license)
 
@@ -510,6 +511,7 @@ unknown detail child survive a decode/encode round trip untouched.
 src/main/java/.../samessage/
   SAMessagePlugin, SAMessageManager      lifecycle + wiring
   SAMessageProperties                    SystemProperty registry
+  LogSafe                                folds mesh-supplied text before it reaches the log
   SAMessageFileConfig                    the <samessage> block in openfire.xml
   RoomBinding, RoomBindingStore          which room follows which ATAK conversation
   RoomDefaults                           naming rules applied at room creation
@@ -535,8 +537,26 @@ src/main/resources/
   readme.html                            in-console usage documentation
   samessage_i18n.properties              property descriptions (PropertyBundleTest enforces them)
 src/main/webapp/                         three admin console JSPs
-src/test/java/                           150 tests, no server required
+src/test/java/                           159 tests, no server required
+docs/
+  java-code-standards.md                 the standard this repo is reviewed against
 ```
+
+---
+
+## Code standards
+
+[`docs/java-code-standards.md`](docs/java-code-standards.md) is the standard this code is written and
+reviewed against: the ranked list of common Java defects, then the agreed canon — Oracle, Google,
+*Effective Java*, SEI CERT, OWASP, SonarSource — with every item marked **PASS**, **GAP** or
+**JUSTIFIED** for this repo. It is shared with the sister Openfire-federation plugin.
+
+Read it before a review or a cleanup. The PASS list exists to stop deliberate decisions being
+"fixed" back: the 42 broad `catch (Exception)` blocks are classified there and nearly all are
+isolation barriers a server plugin needs, and `MeshContact.displayName()` is raw on purpose because
+addresses are built from it. It also records the one rule the admin JSPs depend on — mesh-supplied
+values go in element text, not attributes, because `escapeHTMLTags` escapes `<` and `>` and nothing
+else.
 
 ---
 

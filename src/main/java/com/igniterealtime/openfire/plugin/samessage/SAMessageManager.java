@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
@@ -261,12 +262,36 @@ public class SAMessageManager implements CotListener {
         }
 
         int announceSeconds = SAMessageProperties.TAK_CONTROL_INTERVAL_SECONDS.getValue();
-        scheduler.scheduleWithFixedDelay(this::announce, 2, announceSeconds, TimeUnit.SECONDS);
-        scheduler.scheduleWithFixedDelay(contacts::sweep,
+        scheduler.scheduleWithFixedDelay(guarded("broadcast the TAK protocol announcement", this::announce),
+            2, announceSeconds, TimeUnit.SECONDS);
+        scheduler.scheduleWithFixedDelay(guarded("sweep expired mesh contacts", contacts::sweep),
             SWEEP_INTERVAL_SECONDS, SWEEP_INTERVAL_SECONDS, TimeUnit.SECONDS);
         // Comfortably inside the contact stale window, so an announced contact never flickers.
-        scheduler.scheduleWithFixedDelay(contactBeacon::beacon,
+        scheduler.scheduleWithFixedDelay(guarded("beacon announced contacts onto the mesh", contactBeacon::beacon),
             CONTACT_BEACON_INTERVAL_SECONDS, CONTACT_BEACON_INTERVAL_SECONDS, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Wraps a periodic task so that one failure cannot stop it running (CERT TPS03-J).
+     *
+     * <p>{@code ScheduledExecutorService} cancels a repeating task permanently the first time its
+     * body throws, and does it silently — the exception goes into the {@code ScheduledFuture}
+     * nobody holds. For these three that is not a missed tick but a bridge that stops working
+     * without saying so: contacts would never expire again, or the mesh would stop hearing our
+     * version announcement, while everything else kept running and the log stayed clean.</p>
+     *
+     * <p>This is the one place a broad catch is not a smell but the requirement. It lives at the
+     * scheduling site rather than inside each task so that the barrier is visibly uniform: two of
+     * the three had no whole-body guard at all, which was not a decision anyone had made.</p>
+     */
+    private static Runnable guarded(String what, Runnable task) {
+        return () -> {
+            try {
+                task.run();
+            } catch (Exception e) {
+                Log.warn("could not {}; the bridge continues and will retry on the next run", what, e);
+            }
+        };
     }
 
     /** Applies the announced-contact settings; separate so {@link #reconfigure} can reuse it. */
@@ -360,13 +385,9 @@ public class SAMessageManager implements CotListener {
 
     /** Broadcasts our protocol-version announcement on both groups, as the spec requires. */
     private void announce() {
-        try {
-            byte[] payload = TakFrame.encodeMesh(negotiator.announcement());
-            transport.send(MulticastTransport.Channel.SA, payload);
-            transport.send(MulticastTransport.Channel.CHAT, payload);
-        } catch (Exception e) {
-            Log.warn("could not broadcast the TAK protocol announcement", e);
-        }
+        byte[] payload = TakFrame.encodeMesh(negotiator.announcement());
+        transport.send(MulticastTransport.Channel.SA, payload);
+        transport.send(MulticastTransport.Channel.CHAT, payload);
     }
 
     /**
@@ -379,7 +400,10 @@ public class SAMessageManager implements CotListener {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(domain.getBytes(StandardCharsets.UTF_8));
             return SAMessageProperties.UID_PREFIX.getValue() + "."
                 + HexFormat.of().formatHex(digest).substring(0, 12);
-        } catch (Exception e) {
+        } catch (NoSuchAlgorithmException e) {
+            // SHA-256 is mandated by the Java platform, so this is unreachable in practice. A
+            // fixed UID still beats failing to start: it only costs peers the ability to tell two
+            // gateways apart.
             return SAMessageProperties.UID_PREFIX.getValue() + ".gateway";
         }
     }

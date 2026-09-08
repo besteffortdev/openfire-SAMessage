@@ -4,6 +4,7 @@ import org.dom4j.Document;
 import org.dom4j.DocumentHelper;
 import org.dom4j.Element;
 import org.dom4j.io.SAXReader;
+import org.xml.sax.SAXException;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
@@ -45,6 +46,12 @@ public final class CotXml {
         } catch (CotParseException e) {
             throw e;
         } catch (Exception e) {
+            // Deliberately broad, and the one place in this class where that is right: the input
+            // is an unauthenticated datagram, and dom4j is free to surface a malformed document as
+            // an unchecked exception. Every failure has to leave here as a CotParseException, or a
+            // hostile packet reaches the receive loop as a RuntimeException instead of a dropped
+            // datagram. (CERT ERR07-J is about not *throwing* these; the signature above no longer
+            // does.)
             throw new CotParseException("malformed CoT XML: " + e.getMessage(), e);
         }
     }
@@ -174,7 +181,7 @@ public final class CotXml {
      * resolution — the whole XXE and billion-laughs family — are switched off outright rather
      * than merely restricted.
      */
-    private static SAXReader reader() throws Exception {
+    private static SAXReader reader() throws SAXException {
         SAXReader reader = new SAXReader();
         reader.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
         reader.setFeature("http://xml.org/sax/features/external-general-entities", false);
