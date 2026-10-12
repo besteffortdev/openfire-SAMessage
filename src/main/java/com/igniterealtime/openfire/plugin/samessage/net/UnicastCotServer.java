@@ -18,6 +18,8 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.util.Enumeration;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -74,6 +76,12 @@ public class UnicastCotServer {
     private volatile Thread acceptor;
     private volatile boolean running;
     private volatile String advertisedEndpoint;
+
+    /**
+     * Accepted connections, so {@link #stop} can close them. Left to the idle timeout, each could
+     * still hand a frame to the listener after the bridge was switched off.
+     */
+    private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
 
     private final AtomicInteger open = new AtomicInteger();
     private final AtomicLong accepted = new AtomicLong();
@@ -163,12 +171,20 @@ public class UnicastCotServer {
                 continue;
             }
 
+            clients.add(client);
+            if (!running) {                                      // stop() swept before the add
+                clients.remove(client);
+                closeQuietly(client);
+                return;
+            }
+
             accepted.incrementAndGet();
             open.incrementAndGet();
             Thread worker = new Thread(() -> {
                 try {
                     serve(client);
                 } finally {
+                    clients.remove(client);
                     open.decrementAndGet();
                 }
             }, "samessage-unicast-" + client.getInetAddress().getHostAddress());
@@ -199,6 +215,7 @@ public class UnicastCotServer {
                     return;
                 }
                 if (frame == null) return;                       // peer closed cleanly
+                if (!running) return;                            // read just as stop() closed it
 
                 received.incrementAndGet();
                 dispatch(frame, source);
@@ -246,6 +263,9 @@ public class UnicastCotServer {
         Thread thread = acceptor;
         if (thread != null) thread.interrupt();
         acceptor = null;
+
+        // Closing a socket is likewise what unblocks its worker parked in a read.
+        for (Socket client : clients) closeQuietly(client);
 
         Log.info("SAMessage unicast CoT listener stopped");
     }

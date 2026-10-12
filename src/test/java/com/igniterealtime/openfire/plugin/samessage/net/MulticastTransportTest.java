@@ -12,10 +12,12 @@ import java.net.InetSocketAddress;
 import java.net.SocketException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -35,6 +37,13 @@ class MulticastTransportTest {
      */
     private static final InetSocketAddress TEST_SA = new InetSocketAddress("239.255.42.99", 46969);
     private static final InetSocketAddress TEST_CHAT = new InetSocketAddress("239.255.42.100", 47012);
+
+    /**
+     * Enough threads and restarts that an unsynchronized endpoint list fails this test on every
+     * run, not just occasionally; it did against 0.3.0.
+     */
+    private static final int READERS = 4;
+    private static final int RESTARTS = 2_000;
 
     private MulticastTransport transport;
 
@@ -121,6 +130,42 @@ class MulticastTransportTest {
 
         assertTrue(received.await(5, TimeUnit.SECONDS), "receive thread stopped after bad input");
         assertTrue(transport.stats(MulticastTransport.Channel.SA).decodeFailures() >= 1);
+    }
+
+    @Test
+    @DisplayName("lets other threads send and read stats while a settings save restarts it")
+    void survivesRestartUnderLoad() throws Exception {
+        // Every settings save stops and restarts the transport, while room egress, the contact
+        // beacon and the admin page keep calling send() and stats() from their own threads.
+        transport = new MulticastTransport((channel, frame, source) -> { });
+        startOrSkip(transport, false);
+
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicBoolean done = new AtomicBoolean();
+        Runnable reader = () -> {
+            byte[] payload = {1, 2, 3};
+            while (!done.get() && failure.get() == null) {
+                try {
+                    transport.send(MulticastTransport.Channel.CHAT, payload);
+                    transport.stats(MulticastTransport.Channel.SA);
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            }
+        };
+        Thread[] readers = new Thread[READERS];
+        for (int i = 0; i < readers.length; i++) (readers[i] = new Thread(reader)).start();
+        try {
+            for (int i = 0; i < RESTARTS && failure.get() == null; i++) {
+                transport.stop();
+                transport.start("", TEST_SA, TEST_CHAT, 1, false);
+            }
+        } finally {
+            done.set(true);
+            for (Thread t : readers) t.join(5_000);
+        }
+
+        assertNull(failure.get(), () -> "a reader failed during a restart: " + failure.get());
     }
 
     @Test

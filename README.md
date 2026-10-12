@@ -537,7 +537,7 @@ src/main/resources/
   readme.html                            in-console usage documentation
   samessage_i18n.properties              property descriptions (PropertyBundleTest enforces them)
 src/main/webapp/                         three admin console JSPs
-src/test/java/                           159 tests, no server required
+src/test/java/                           162 tests, no server required
 docs/
   java-code-standards.md                 the standard this repo is reviewed against
 ```

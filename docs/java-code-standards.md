@@ -186,7 +186,8 @@ those would only obscure where the real boundary is. `MeshComponent.reportRefusa
 | **TPS03-J** Pool tasks must not fail silently | **FIXED in 0.3.0** — see section A. |
 | **LCK00-J** Use private final lock objects | Review item — `synchronized` on `MeshRosterGroup`/`SAMessageManager` methods locks `this`; both are plugin-internal singletons with no external caller to contend with. |
 | **THI03-J** Always call `wait()`/`await()` in a loop | **N/A** — no `wait`/`notify`. |
-| **EJ Item 78** Synchronize access to shared mutable data | **PASS** — `MeshContact`'s cross-thread fields are `volatile`; the registry is a `ConcurrentHashMap`. |
+| **EJ Item 78** Synchronize access to shared mutable data | **FIXED in 0.3.1** — `MeshContact`'s cross-thread fields are `volatile` and the registry is a `ConcurrentHashMap`, but `MulticastTransport.endpoints` was a plain `ArrayList` that `start`/`stop` rewrote under the lock while `send`/`stats` read it without one. Every settings save restarts the transport, so a room message relayed at that moment could throw `ConcurrentModificationException` (caught and logged by the egress barrier; the message was dropped). The list is now replaced whole, never mutated. `MulticastTransportTest.survivesRestartUnderLoad` failed on every run against 0.3.0. |
+| **Bounded shutdown** | **FIXED in 0.3.1** — `UnicastCotServer.stop` closed only the listening socket, so an open connection lived on until its 120 s idle timeout and could hand one more frame to the listener after the bridge was switched off. `stop` now closes every accepted connection, and a frame read during the stop is dropped. Covered by `UnicastCotServerTest`. |
 | **EJ Item 80** Prefer executors and tasks to threads | **PASS** — `ScheduledExecutorService` throughout; `MucEventBridge` moves listener work off the MUC dispatch thread deliberately. |
 
 ### D. API and object design
@@ -242,7 +243,7 @@ These are not style. Each has a specific, checkable code consequence.
 | **ACM 1.2 — Avoid harm** | Security controls fail closed, not open. | **PASS** — everything outward ships off; a decode failure drops the datagram rather than passing it on. |
 | **ACM 1.3 — Be honest and trustworthy** | The UI must never claim something the code did not do. | **PASS** — the settings page reports the `HybridGroupProvider` prerequisite rather than failing silently. |
 | **ACM 1.6 — Respect privacy** | Do not log message bodies or user content. | **GAP, small but real** — `GeoChatIngress` logs a sender and chatroom but not the body, which is right. But this plugin *beacons XMPP users onto a public radio segment* when `meshPresence` is on. That is the privacy question here, and it is addressed by design (opt-in, only while in conversation, TTL-expiring, account directory never beaconed) rather than by a log rule. Worth re-reading whenever that path changes. |
-| **ACM 2.5 / SE 3.10 — Adequate testing** | Automated tests proportionate to risk. | **PASS — and this is where the two repos differ most.** 159 tests across 13 classes, covering the codec round trip, framing, nickname derivation, contact expiry, protocol negotiation and now log forging. The sister plugin's largest gap is this repo's strongest area; refactors here can be verified by running them, not by diffing constant pools. |
+| **ACM 2.5 / SE 3.10 — Adequate testing** | Automated tests proportionate to risk. | **PASS — and this is where the two repos differ most.** 162 tests across 15 classes, covering the codec round trip, framing, nickname derivation, contact expiry, protocol negotiation and now log forging. The sister plugin's largest gap is this repo's strongest area; refactors here can be verified by running them, not by diffing constant pools. |
 | **SE 3.11 — Document known limitations** | Document what does *not* work. | **PASS** — README § Status lists the two open items, including one explicitly "not confirmed against how ATAK parses the field". |
 | **SE 6.07 / 8.02 — Be accurate about your software** | Release notes state what was verified and what was not. | **PASS** — "confirmed against real ATAK/WinTAK clients" is scoped to the paths actually tested. |
 
@@ -266,9 +267,14 @@ defect — but items 1 and 2 were closer to defects than the audit expected.
 5. ~~Add tests for the above~~ (ACM 2.5) — `LogSafeTest`, 9 cases written as the attacks rather than
    as the implementation.
 
+**Done in 0.3.1:**
+
+6. ~~Stop the multicast endpoint list racing a settings save~~ (EJ Item 78) — see section C.
+7. ~~Close accepted unicast connections on stop~~ — see section C.
+
 **Remaining, in order:**
 
-6. **Keep untrusted values out of attribute contexts in the JSPs** (XSS). Today every mesh-supplied
+8. **Keep untrusted values out of attribute contexts in the JSPs** (XSS). Today every mesh-supplied
    value in `samessage-settings.jsp` lands in `<td>` element text, where `escapeHTMLTags` — which
    escapes `<` and `>` and nothing else — is enough. Moving one into an attribute (`title="…"`,
    `value="…"`, an `onclick`, or a JS string) silently stops being safe, because a `"` in a callsign
@@ -277,9 +283,9 @@ defect — but items 1 and 2 were closer to defects than the audit expected.
    `jsArg` / `cssEscape` separate for exactly this reason — that separation is the model, not a
    thing to collapse. **The rule for this repo: element text only, or switch the escaper to match
    the context.**
-7. **Consider private final lock objects** (LCK00-J) in `MeshRosterGroup` and `SAMessageManager`.
+9. **Consider private final lock objects** (LCK00-J) in `MeshRosterGroup` and `SAMessageManager`.
    Low value while both are plugin-internal singletons; revisit if either is ever exposed.
-8. **Watch S1192** as the CoT vocabulary grows. Hoist a literal when it names one concept in more
+10. **Watch S1192** as the CoT vocabulary grows. Hoist a literal when it names one concept in more
    than one file; leave it when two files mean different things by the same word.
 
 ## How 0.3.0 was verified

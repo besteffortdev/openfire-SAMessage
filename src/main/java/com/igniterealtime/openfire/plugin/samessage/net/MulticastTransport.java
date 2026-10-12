@@ -73,7 +73,12 @@ public class MulticastTransport {
     }
 
     private final CotListener listener;
-    private final List<Endpoint> endpoints = new ArrayList<>();
+    /**
+     * Replaced whole, never modified in place. {@link #send} and {@link #stats} read it without the
+     * lock, from room egress, the contact beacon and the admin page, while every settings save
+     * stops and restarts the transport under it.
+     */
+    private volatile List<Endpoint> endpoints = List.of();
     private volatile boolean running;
 
     public MulticastTransport(CotListener listener) {
@@ -99,18 +104,20 @@ public class MulticastTransport {
         Log.info("SAMessage transport starting on interface {} (SA {}, chat {}, ttl {}, loopback {})",
             netIf == null ? "<default>" : netIf.getName(), saGroup, chatGroup, ttl, loopback);
 
+        List<Endpoint> opened = new ArrayList<>(2);
         try {
-            endpoints.add(open(Channel.SA, saGroup, netIf, ttl, loopback));
-            endpoints.add(open(Channel.CHAT, chatGroup, netIf, ttl, loopback));
+            opened.add(open(Channel.SA, saGroup, netIf, ttl, loopback));
+            opened.add(open(Channel.CHAT, chatGroup, netIf, ttl, loopback));
         } catch (IOException e) {
             // Never leave one group joined and the other not; the bridge would look alive while
             // silently missing half its traffic.
-            closeAll();
+            closeAll(opened);
             throw e;
         }
 
+        endpoints = List.copyOf(opened);
         running = true;
-        for (Endpoint ep : endpoints) {
+        for (Endpoint ep : opened) {
             ep.receiver = new Thread(() -> receiveLoop(ep), "samessage-rx-" + ep.channel.name().toLowerCase());
             ep.receiver.setDaemon(true);
             ep.receiver.start();
@@ -209,17 +216,19 @@ public class MulticastTransport {
 
     public synchronized void stop() {
         running = false;
-        for (Endpoint ep : endpoints) {
+        List<Endpoint> closing = endpoints;
+        endpoints = List.of();
+        for (Endpoint ep : closing) {
             // Closing the socket is what unblocks the thread parked in receive().
             ep.socket.close();
             if (ep.receiver != null) ep.receiver.interrupt();
         }
-        closeAll();
+        closeAll(closing);
         Log.info("SAMessage transport stopped");
     }
 
-    private void closeAll() {
-        for (Endpoint ep : endpoints) {
+    private static void closeAll(List<Endpoint> eps) {
+        for (Endpoint ep : eps) {
             try {
                 if (!ep.socket.isClosed()) {
                     ep.socket.leaveGroup(ep.group, ep.netIf);
@@ -229,7 +238,6 @@ public class MulticastTransport {
                 Log.debug("{}: leaving {} failed during shutdown: {}", ep.channel, ep.group, e.getMessage());
             }
         }
-        endpoints.clear();
     }
 
     public boolean isRunning() {
