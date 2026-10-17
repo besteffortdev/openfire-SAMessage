@@ -43,7 +43,8 @@
     <!--
         Static admin-console assets. The .jsp sources themselves are deliberately excluded: they
         are compiled into the classes jar at build time, so shipping the source would be dead
-        weight that also invites the belief that editing it in place does something.
+        weight that also invites the belief that editing it in place does something. The same
+        goes for the .jspf fragments, which are compiled into every page that includes them.
     -->
     <fileSets>
         <fileSet>
@@ -51,6 +52,7 @@
             <outputDirectory>web</outputDirectory>
             <excludes>
                 <exclude>**/*.jsp</exclude>
+                <exclude>**/*.jspf</exclude>
                 <exclude>WEB-INF/web.xml</exclude>
             </excludes>
         </fileSet>

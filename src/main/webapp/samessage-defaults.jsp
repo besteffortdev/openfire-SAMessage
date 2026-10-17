@@ -8,23 +8,9 @@
 <%@ page contentType="text/html;charset=UTF-8" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.RoomBinding" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.RoomDefaults" %>
-<%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageManager" %>
-<%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessagePlugin" %>
-<%@ page import="org.jivesoftware.util.ParamUtils" %>
-<%@ page import="org.jivesoftware.util.StringUtils" %>
-<jsp:useBean id="webManager" class="org.jivesoftware.util.WebManager"/>
-<% webManager.init(request, response, session, application, out); %>
+<%@ include file="samessage-page.jspf" %>
 <%
-    SAMessagePlugin plugin = SAMessagePlugin.getInstance();
-    SAMessageManager manager = plugin == null ? null : plugin.getManager();
-
     boolean save = ParamUtils.getBooleanParameter(request, "save");
-
-    // Render-only — PluginServlet already validated the submitted token and rotated this one.
-    // See the comment in samessage-settings.jsp; testing it here rejects every save.
-    String csrf = (String) request.getAttribute("csrf");
-    String errorMessage = null;
-    String successMessage = null;
 
     RoomDefaults defaults = manager == null ? null : manager.getDefaults();
 
@@ -59,20 +45,7 @@
 </head>
 <body>
 
-<% if (errorMessage != null) { %>
-<div class="jive-error">
-    <table cellpadding="0" cellspacing="0" border="0">
-        <tr><td class="jive-icon-label"><%= errorMessage %></td></tr>
-    </table>
-</div><br>
-<% } %>
-<% if (successMessage != null) { %>
-<div class="jive-success">
-    <table cellpadding="0" cellspacing="0" border="0">
-        <tr><td class="jive-icon-label"><%= StringUtils.escapeHTMLTags(successMessage) %></td></tr>
-    </table>
-</div><br>
-<% } %>
+<%@ include file="samessage-messages.jspf" %>
 
 <% if (manager == null) { %>
 <p>The SA Message plugin is not running.</p>

@@ -8,34 +8,17 @@
 --%>
 <%@ page contentType="text/html;charset=UTF-8" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.RoomBinding" %>
-<%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageManager" %>
-<%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessagePlugin" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.cot.GeoChatMessage" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact" %>
-<%@ page import="org.jivesoftware.util.ParamUtils" %>
-<%@ page import="org.jivesoftware.util.StringUtils" %>
 <%@ page import="org.xmpp.packet.JID" %>
 <%@ page import="java.net.URLEncoder" %>
 <%@ page import="java.nio.charset.StandardCharsets" %>
 <%@ page import="java.util.TreeSet" %>
-<jsp:useBean id="webManager" class="org.jivesoftware.util.WebManager"/>
-<% webManager.init(request, response, session, application, out); %>
+<%@ include file="samessage-page.jspf" %>
 <%
-    SAMessagePlugin plugin = SAMessagePlugin.getInstance();
-    SAMessageManager manager = plugin == null ? null : plugin.getManager();
-
     String roomJidParam = ParamUtils.getParameter(request, "roomJID");
     boolean save = ParamUtils.getBooleanParameter(request, "save");
     boolean unbind = ParamUtils.getBooleanParameter(request, "unbind");
-
-    String errorMessage = null;
-    String successMessage = null;
-
-    // CSRF: PluginServlet validates the submitted token against the HTTP session on every non-GET
-    // (enabled by <csrfProtectionEnabled> in plugin.xml) and redirects away on a mismatch, so a
-    // form without the hidden field below never reaches this page. The value here is a FRESH token
-    // minted after that check — render it, never compare it. See samessage-settings.jsp.
-    String csrf = (String) request.getAttribute("csrf");
 
     JID roomJID = null;
     String roomJid = null;
@@ -107,20 +90,7 @@
 </head>
 <body>
 
-<% if (errorMessage != null) { %>
-<div class="jive-error">
-    <table cellpadding="0" cellspacing="0" border="0">
-        <tr><td class="jive-icon-label"><%= errorMessage %></td></tr>
-    </table>
-</div><br>
-<% } %>
-<% if (successMessage != null) { %>
-<div class="jive-success">
-    <table cellpadding="0" cellspacing="0" border="0">
-        <tr><td class="jive-icon-label"><%= successMessage %></td></tr>
-    </table>
-</div><br>
-<% } %>
+<%@ include file="samessage-messages.jspf" %>
 
 <% if (manager == null) { %>
 <p>The SA Message plugin is not running.</p>

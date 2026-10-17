@@ -1,0 +1,15 @@
+<%-- The error and success banners for the messages set up in samessage-page.jspf. --%>
+<% if (errorMessage != null) { %>
+<div class="jive-error">
+    <table cellpadding="0" cellspacing="0" border="0">
+        <tr><td class="jive-icon-label"><%= errorMessage %></td></tr>
+    </table>
+</div><br>
+<% } %>
+<% if (successMessage != null) { %>
+<div class="jive-success">
+    <table cellpadding="0" cellspacing="0" border="0">
+        <tr><td class="jive-icon-label"><%= StringUtils.escapeHTMLTags(successMessage) %></td></tr>
+    </table>
+</div><br>
+<% } %>

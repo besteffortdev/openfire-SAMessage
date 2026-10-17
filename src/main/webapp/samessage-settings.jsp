@@ -4,76 +4,61 @@
 <%@ page contentType="text/html;charset=UTF-8" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.RoomBinding" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageFileConfig" %>
-<%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageManager" %>
-<%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessagePlugin" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageProperties" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatEgress" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatIngress" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport" %>
 <%@ page import="org.jivesoftware.util.JiveGlobals" %>
-<%@ page import="org.jivesoftware.util.ParamUtils" %>
-<%@ page import="org.jivesoftware.util.StringUtils" %>
+<%@ page import="org.jivesoftware.util.SystemProperty" %>
+<%@ page import="javax.servlet.http.HttpServletRequest" %>
 <%@ page import="java.net.URLEncoder" %>
 <%@ page import="java.nio.charset.StandardCharsets" %>
 <%@ page import="java.util.Date" %>
 <%@ page import="java.util.Map" %>
-<jsp:useBean id="webManager" class="org.jivesoftware.util.WebManager"/>
-<% webManager.init(request, response, session, application, out); %>
-<%
-    SAMessagePlugin plugin = SAMessagePlugin.getInstance();
-    SAMessageManager manager = plugin == null ? null : plugin.getManager();
+<%@ include file="samessage-page.jspf" %>
+<%!
+    // Form field -> property. A blank or unparseable field falls back to the property's own
+    // default, never to a literal copied here: SAMessageProperties stays the single source of truth,
+    // because a copy once silently became the effective TTL whenever the field was left blank.
 
+    /** The field's text, stripped. */
+    static void setText(HttpServletRequest request, String field, SystemProperty<String> prop) {
+        prop.setValue(ParamUtils.getStringParameter(request, field, prop.getDefaultValue()).strip());
+    }
+
+    static void setNumber(HttpServletRequest request, String field, SystemProperty<Integer> prop) {
+        prop.setValue(ParamUtils.getIntParameter(request, field, prop.getDefaultValue()));
+    }
+
+    /** A checkbox: absent from the post means unticked. */
+    static void setFlag(HttpServletRequest request, String field, SystemProperty<Boolean> prop) {
+        prop.setValue(ParamUtils.getBooleanParameter(request, field));
+    }
+%>
+<%
     boolean save = ParamUtils.getBooleanParameter(request, "save");
     boolean reload = ParamUtils.getBooleanParameter(request, "reload");
 
-    // Do NOT re-validate the CSRF token here. PluginServlet has already compared the submitted
-    // parameter against the copy in the HTTP session and redirected away if it did not match; it
-    // then calls setCSRF(), which mints a BRAND NEW token and puts that in this request attribute
-    // for the form below. So this value is never the one the browser just submitted, and comparing
-    // the two rejected every single save with a bogus "session has expired". The token is
-    // write-only to this page: render it into the form, never test it.
-    String csrf = (String) request.getAttribute("csrf");
-    String errorMessage = null;
-    String successMessage = null;
-
     if (save && manager != null) {
         try {
-            SAMessageProperties.ENABLED.setValue(ParamUtils.getBooleanParameter(request, "enabled"));
-            SAMessageProperties.INTERFACE.setValue(
-                ParamUtils.getStringParameter(request, "iface", "").strip());
-            SAMessageProperties.SA_GROUP.setValue(
-                ParamUtils.getStringParameter(request, "saGroup", "239.2.3.1").strip());
-            SAMessageProperties.SA_PORT.setValue(ParamUtils.getIntParameter(request, "saPort", 6969));
-            SAMessageProperties.CHAT_GROUP.setValue(
-                ParamUtils.getStringParameter(request, "chatGroup", "224.10.10.1").strip());
-            SAMessageProperties.CHAT_PORT.setValue(ParamUtils.getIntParameter(request, "chatPort", 17012));
-            // Fall back to the property's own default rather than a literal, so the TTL declared
-            // in SAMessageProperties stays the single source of truth. A hardcoded copy here
-            // silently becomes the effective value whenever the field is blank or unparseable.
-            SAMessageProperties.TTL.setValue(
-                ParamUtils.getIntParameter(request, "ttl", SAMessageProperties.TTL.getDefaultValue()));
-            SAMessageProperties.LOOPBACK.setValue(ParamUtils.getBooleanParameter(request, "loopback"));
-            SAMessageProperties.PROTOCOL_VERSION.setValue(
-                ParamUtils.getStringParameter(request, "protocol", "auto"));
-            SAMessageProperties.EGRESS_MAX_PER_MINUTE.setValue(
-                ParamUtils.getIntParameter(request, "egressRate", 60));
-            SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.setValue(
-                ParamUtils.getIntParameter(request, "grace", 60));
-            SAMessageProperties.ROSTER_SHARING.setValue(
-                ParamUtils.getBooleanParameter(request, "rosterSharing"));
-            SAMessageProperties.ROSTER_GROUP.setValue(
-                ParamUtils.getStringParameter(request, "rosterGroup",
-                    SAMessageProperties.ROSTER_GROUP.getDefaultValue()).strip());
-            SAMessageProperties.ROSTER_VISIBLE_TO.setValue(
-                ParamUtils.getStringParameter(request, "rosterVisibleTo", "").strip());
-            SAMessageProperties.DIRECT_MESSAGES.setValue(
-                ParamUtils.getBooleanParameter(request, "directMessages"));
-            SAMessageProperties.MESH_PRESENCE.setValue(
-                ParamUtils.getBooleanParameter(request, "meshPresence"));
-            SAMessageProperties.MESH_TEAM.setValue(
-                ParamUtils.getStringParameter(request, "meshTeam",
-                    SAMessageProperties.MESH_TEAM.getDefaultValue()).strip());
+            setFlag(request, "enabled", SAMessageProperties.ENABLED);
+            setText(request, "iface", SAMessageProperties.INTERFACE);
+            setText(request, "saGroup", SAMessageProperties.SA_GROUP);
+            setNumber(request, "saPort", SAMessageProperties.SA_PORT);
+            setText(request, "chatGroup", SAMessageProperties.CHAT_GROUP);
+            setNumber(request, "chatPort", SAMessageProperties.CHAT_PORT);
+            setNumber(request, "ttl", SAMessageProperties.TTL);
+            setFlag(request, "loopback", SAMessageProperties.LOOPBACK);
+            setText(request, "protocol", SAMessageProperties.PROTOCOL_VERSION);
+            setNumber(request, "egressRate", SAMessageProperties.EGRESS_MAX_PER_MINUTE);
+            setNumber(request, "grace", SAMessageProperties.CONTACT_STALE_GRACE_SECONDS);
+            setFlag(request, "rosterSharing", SAMessageProperties.ROSTER_SHARING);
+            setText(request, "rosterGroup", SAMessageProperties.ROSTER_GROUP);
+            setText(request, "rosterVisibleTo", SAMessageProperties.ROSTER_VISIBLE_TO);
+            setFlag(request, "directMessages", SAMessageProperties.DIRECT_MESSAGES);
+            setFlag(request, "meshPresence", SAMessageProperties.MESH_PRESENCE);
+            setText(request, "meshTeam", SAMessageProperties.MESH_TEAM);
             // Not stripped: " (mesh)" is as reasonable as "-mesh", and a leading space is the only
             // way to write it. An empty field means the callsign alone, so no default is applied.
             SAMessageProperties.MESH_NICKNAME_SUFFIX.setValue(
@@ -119,20 +104,7 @@
 </head>
 <body>
 
-<% if (errorMessage != null) { %>
-<div class="jive-error">
-    <table cellpadding="0" cellspacing="0" border="0">
-        <tr><td class="jive-icon-label"><%= errorMessage %></td></tr>
-    </table>
-</div><br>
-<% } %>
-<% if (successMessage != null) { %>
-<div class="jive-success">
-    <table cellpadding="0" cellspacing="0" border="0">
-        <tr><td class="jive-icon-label"><%= StringUtils.escapeHTMLTags(successMessage) %></td></tr>
-    </table>
-</div><br>
-<% } %>
+<%@ include file="samessage-messages.jspf" %>
 
 <% if (manager == null) { %>
 <p>The SA Message plugin is not running.</p>

@@ -1,0 +1,31 @@
+<%--
+    Shared start of every ATAK Bridge admin page, included statically right after the page's own
+    directives, so everything declared here becomes the including page's own variables:
+
+      manager         the running bridge, or null while the plugin is not loaded
+      csrf            the token to render into the page's forms
+      errorMessage    shown by samessage-messages.jspf; may carry markup, so escape untrusted text
+                      where the message is built
+      successMessage  shown by samessage-messages.jspf; plain text, escaped when it is shown
+--%>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageManager" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessagePlugin" %>
+<%@ page import="org.jivesoftware.util.ParamUtils" %>
+<%@ page import="org.jivesoftware.util.StringUtils" %>
+<jsp:useBean id="webManager" class="org.jivesoftware.util.WebManager"/>
+<% webManager.init(request, response, session, application, out); %>
+<%
+    SAMessagePlugin plugin = SAMessagePlugin.getInstance();
+    SAMessageManager manager = plugin == null ? null : plugin.getManager();
+
+    // Do NOT re-validate the CSRF token here. PluginServlet has already compared the submitted
+    // parameter against the copy in the HTTP session and redirected away if it did not match; it
+    // then calls setCSRF(), which mints a BRAND NEW token and puts that in this request attribute
+    // for the form below. So this value is never the one the browser just submitted, and comparing
+    // the two rejected every single save with a bogus "session has expired". The token is
+    // write-only to these pages: render it into the form, never test it.
+    String csrf = (String) request.getAttribute("csrf");
+
+    String errorMessage = null;
+    String successMessage = null;
+%>
