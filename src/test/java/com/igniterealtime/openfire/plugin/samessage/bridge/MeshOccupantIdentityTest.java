@@ -16,14 +16,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * The identity a mesh operator occupies rooms under: {@code <callsign>@mesh.example.org/<uid hash>}.
- *
- * <p>Only the pure parts are exercised here — everything else in {@link MucInjector} and
- * {@link MeshComponent} needs a running {@code XMPPServer}. These functions are worth testing on
- * their own anyway, because they fail in ways that are invisible until they matter: a callsign that
- * will not make a JID throws on the multicast receive thread, two operators sharing an address are
- * merged by MUC into one occupant with one message history, and a resource that moved with the
- * callsign would strand the old occupant in the room on every rename.</p>
+ * The address a mesh operator occupies rooms under, {@code <callsign>@mesh.example.org/<uid hash>}:
+ * always a valid JID, distinct for two operators who share a callsign, and stable across renames.
  */
 class MeshOccupantIdentityTest {
 

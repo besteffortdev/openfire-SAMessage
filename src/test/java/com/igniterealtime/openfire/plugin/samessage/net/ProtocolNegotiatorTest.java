@@ -11,10 +11,7 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * The negotiation rule is the one piece of transport logic that decides whether messages are
- * readable by the other side at all, so it is tested independently of any socket.
- */
+/** The version negotiation rule, which decides whether the other side can read our messages at all. */
 class ProtocolNegotiatorTest {
 
     private static final String OUR_UID = "OPENFIRE.deadbeef";

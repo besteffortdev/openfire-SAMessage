@@ -10,12 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
 /**
- * What an ATAK operator is called once they reach Openfire.
- *
- * <p>An operator has no account, so nothing in Openfire knows their name — left alone, clients show
- * the routing address and a user sees "alpha-1" for someone whose callsign is "Alpha 1". The rule
- * here is what a contact list and a user card both read, so the cases that matter are the ones where
- * the address and the callsign disagree.</p>
+ * The name Openfire shows for an ATAK operator, who has no account: their callsign, not the routing
+ * address derived from it. The cases that matter are those where the two disagree.
  */
 class MeshNicknameTest {
 

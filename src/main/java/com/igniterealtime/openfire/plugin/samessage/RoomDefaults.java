@@ -7,23 +7,12 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 /**
- * Rules that bind a room to an ATAK conversation the moment it is created.
- *
- * <p>This is how the bridge covers room <em>creation</em>. Openfire's "Create New Room" page is a
- * core precompiled JSP that a plugin cannot add fields to, so instead an admin writes rules here
- * once and any room whose name matches comes up already bridged — no manual step, and no chance of
- * someone creating the room and forgetting.</p>
- *
- * <p>A rule is {@code pattern=chatroom}, where {@code pattern} matches the room's node with
- * {@code *} as a wildcard. The first matching rule wins, so specific rules can be listed above
- * general ones:</p>
- * <pre>
- *   cyan-*=Cyan
- *   red-*=Red
- *   mesh-*=All Chat Rooms
- * </pre>
+ * Naming rules that bridge a room the moment it is created, as {@code pattern=chatroom} lines such
+ * as {@code cyan-*=Cyan}. {@code *} matches any run of characters and the first matching rule wins.
  */
 public class RoomDefaults {
 
@@ -36,17 +25,11 @@ public class RoomDefaults {
     /** One rule: a room-name pattern and the ATAK conversation to bind matching rooms to. */
     public record Rule(String pattern, String chatroom) {
 
-        /**
-         * Matches the room node against the pattern, {@code *} matching any run of characters.
-         *
-         * <p>Case is folded on the inputs before the regex is assembled, never on the assembled
-         * regex — lower-casing a pattern containing {@code \Q}/{@code \E} quoting turns it into
-         * {@code \q}/{@code \e}, and {@code \e} is the escape character, so the pattern would
-         * quietly stop matching anything.</p>
-         */
+        /** Whether the room node matches the pattern, ignoring case. */
         public boolean matches(String roomNode) {
             if (roomNode == null || pattern == null) return false;
 
+            // Fold case before quoting: lower-casing \Q...\E would turn \E into the escape \e.
             String node = roomNode.toLowerCase(Locale.ROOT);
             String folded = pattern.strip().toLowerCase(Locale.ROOT);
 
@@ -54,14 +37,12 @@ public class RoomDefaults {
             String[] literals = folded.split("\\*", -1);
             for (int i = 0; i < literals.length; i++) {
                 if (i > 0) regex.append(".*");
-                if (!literals[i].isEmpty()) regex.append(java.util.regex.Pattern.quote(literals[i]));
+                if (!literals[i].isEmpty()) regex.append(Pattern.quote(literals[i]));
             }
             try {
                 return node.matches(regex.toString());
-            } catch (java.util.regex.PatternSyntaxException e) {
-                // Every literal is Pattern.quote'd above, so this needs a pattern that survived
-                // quoting to reach here. No match is the safe answer: a rule that cannot be
-                // compiled must not bridge a room by accident.
+            } catch (PatternSyntaxException unusable) {
+                // A rule that cannot be compiled must not bridge a room by accident.
                 return false;
             }
         }
@@ -75,6 +56,7 @@ public class RoomDefaults {
         load();
     }
 
+    /** Reads the stored rules, skipping malformed lines and {@code #} comments. */
     public final void load() {
         List<Rule> parsed = new ArrayList<>();
         String raw = JiveGlobals.getProperty(PROP_RULES, "").strip();
@@ -108,7 +90,7 @@ public class RoomDefaults {
         try {
             return RoomBinding.Direction.valueOf(
                 JiveGlobals.getProperty(PROP_DIRECTION, RoomBinding.Direction.BOTH.name()));
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException unknown) {
             return RoomBinding.Direction.BOTH;
         }
     }
@@ -122,11 +104,7 @@ public class RoomDefaults {
         JiveGlobals.setProperty(PROP_OCCUPANTS, Boolean.toString(showOccupants));
     }
 
-    /**
-     * Binds a newly created room if any rule matches its name. An existing binding is left alone —
-     * a room recreated under a name someone has since configured by hand must keep that
-     * configuration.
-     */
+    /** Binds a new room if a rule matches its name; a room that already has a binding keeps it. */
     public void applyTo(String roomJid) {
         if (roomJid == null || bindings.forRoom(roomJid) != null) return;
 

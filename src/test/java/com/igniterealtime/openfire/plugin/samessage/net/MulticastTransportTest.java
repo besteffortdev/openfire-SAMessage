@@ -24,25 +24,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * Exercises the real socket path — join, send, receive, decode — over loopback multicast.
- *
- * <p>Multicast is not guaranteed to work in every build environment (a container with no
- * multicast-capable interface is the usual reason), so the socket tests skip rather than fail when
- * the environment cannot support them. The interface-resolution tests always run.</p>
+ * The real socket path, join, send, receive and decode, over loopback multicast. Socket tests skip
+ * where the build environment has no multicast; the interface-resolution tests always run.
  */
 class MulticastTransportTest {
 
-    /**
-     * Administratively-scoped addresses in a range nothing else uses, on high ports, so a test run
-     * cannot be confused with — or disturb — real ATAK traffic on 239.2.3.1 / 224.10.10.1.
-     */
+    /** Administratively scoped groups on high ports, so a test run cannot disturb real ATAK traffic. */
     private static final InetSocketAddress TEST_SA = new InetSocketAddress("239.255.42.99", 46969);
     private static final InetSocketAddress TEST_CHAT = new InetSocketAddress("239.255.42.100", 47012);
 
-    /**
-     * Enough threads and restarts that an unsynchronized endpoint list fails this test on every
-     * run, not just occasionally; it did against 0.3.0.
-     */
+    /** Enough that an unsynchronized endpoint list fails on every run, as it did against 0.3.0. */
     private static final int READERS = 4;
     private static final int RESTARTS = 2_000;
 

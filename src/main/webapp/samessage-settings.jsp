@@ -1,12 +1,11 @@
-<%--
-    Server-wide bridge settings and live status.
---%>
+<%-- Server-wide bridge settings and live status. --%>
 <%@ page contentType="text/html;charset=UTF-8" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.RoomBinding" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageFileConfig" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageProperties" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatEgress" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatIngress" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.MeshRosterGroup" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport" %>
 <%@ page import="org.jivesoftware.util.JiveGlobals" %>
@@ -18,9 +17,7 @@
 <%@ page import="java.util.Map" %>
 <%@ include file="samessage-page.jspf" %>
 <%!
-    // Form field -> property. A blank or unparseable field falls back to the property's own
-    // default, never to a literal copied here: SAMessageProperties stays the single source of truth,
-    // because a copy once silently became the effective TTL whenever the field was left blank.
+    // A blank or unparseable field falls back to the property's own default, never to a copy of it.
 
     /** The field's text, stripped. */
     static void setText(HttpServletRequest request, String field, SystemProperty<String> prop) {
@@ -59,13 +56,10 @@
             setFlag(request, "directMessages", SAMessageProperties.DIRECT_MESSAGES);
             setFlag(request, "meshPresence", SAMessageProperties.MESH_PRESENCE);
             setText(request, "meshTeam", SAMessageProperties.MESH_TEAM);
-            // Not stripped: " (mesh)" is as reasonable as "-mesh", and a leading space is the only
-            // way to write it. An empty field means the callsign alone, so no default is applied.
+            // Not stripped, so " (mesh)" can be written; empty means the callsign alone.
             SAMessageProperties.MESH_NICKNAME_SUFFIX.setValue(
                 ParamUtils.getStringParameter(request, "meshNicknameSuffix", ""));
 
-            // Rejoins the groups with the new settings, so an interface or address change takes
-            // effect without reloading the plugin.
             manager.reconfigure();
 
             successMessage = manager.isTransportRunning()
@@ -73,8 +67,8 @@
                 : SAMessageProperties.ENABLED.getValue()
                     ? "Settings saved, but the bridge could not start: " + manager.lastStartError()
                     : "Settings saved. The bridge is switched off.";
-        } catch (Exception e) {
-            errorMessage = "Could not apply settings: " + StringUtils.escapeHTMLTags(e.getMessage());
+        } catch (RuntimeException e) {
+            errorMessage = failure("apply the settings", e);
         }
     } else if (reload && manager != null) {
         try {
@@ -91,9 +85,8 @@
                     + " room(s) updated" + (r.rulesUpdated() > 0 ? ", creation rules replaced" : "")
                     + ".";
             }
-        } catch (Exception e) {
-            errorMessage = "Could not read the configuration file: "
-                + StringUtils.escapeHTMLTags(e.getMessage());
+        } catch (RuntimeException e) {
+            errorMessage = failure("read the configuration file", e);
         }
     }
 %>
@@ -107,7 +100,7 @@
 <%@ include file="samessage-messages.jspf" %>
 
 <% if (manager == null) { %>
-<p>The SA Message plugin is not running.</p>
+<p>The ATAK bridge is not running; the Openfire log says why.</p>
 <% } else { %>
 
 <p>
@@ -115,7 +108,6 @@
     conversation from that room's <b>ATAK Bridge</b> page.
 </p>
 
-<%-- ── status ────────────────────────────────────────────────────────────── --%>
 <div class="jive-contentBoxHeader">Status</div>
 <div class="jive-contentBox">
     <table cellpadding="3" cellspacing="0" border="0" width="100%">
@@ -165,8 +157,7 @@
     <% if (manager.isTransportRunning()) {
         MulticastTransport.Stats sa = manager.getTransport().stats(MulticastTransport.Channel.SA);
         MulticastTransport.Stats chat = manager.getTransport().stats(MulticastTransport.Channel.CHAT);
-        // Not named 'in'/'out': 'out' is the JSP implicit JspWriter, and shadowing it
-        // is a compile error rather than a warning.
+        // Not named "out": that is the JSP's own writer.
         GeoChatIngress.Stats ingressStats = manager.getIngress().stats();
         GeoChatEgress.Stats egressStats = manager.getEgress().stats();
     %>
@@ -221,7 +212,6 @@
     <% } %>
 </div>
 
-<%-- ── openfire.xml <samessage> block ────────────────────────────────────── --%>
 <%
     SAMessageFileConfig fileConfig = manager.getFileConfig();
     SAMessageFileConfig.IngestResult ingest = fileConfig.lastResult();
@@ -281,7 +271,6 @@
     </form>
 </div>
 
-<%-- ── mesh contacts ─────────────────────────────────────────────────────── --%>
 <% if (manager.getContacts().size() > 0) { %>
 <br>
 <div class="jive-contentBoxHeader">Contacts on the mesh</div>
@@ -305,7 +294,6 @@
 </div>
 <% } %>
 
-<%-- ── bound rooms ───────────────────────────────────────────────────────── --%>
 <% if (manager.getBindings().size() > 0) { %>
 <br>
 <div class="jive-contentBoxHeader">Bridged rooms</div>
@@ -331,7 +319,6 @@
 </div>
 <% } %>
 
-<%-- ── settings ──────────────────────────────────────────────────────────── --%>
 <br>
 <form action="samessage-settings.jsp" method="post">
     <input type="hidden" name="csrf" value="<%= csrf == null ? "" : csrf %>">
@@ -466,8 +453,7 @@
     <div class="jive-contentBoxHeader">Contact lists</div>
     <div class="jive-contentBox">
         <%
-            String rosterProblem = com.igniterealtime.openfire.plugin.samessage.bridge.MeshRosterGroup
-                .unavailableReason();
+            String rosterProblem = MeshRosterGroup.unavailableReason();
             int sharedCount = manager.getRosterGroup().size();
         %>
         <% if (rosterProblem != null) { %>

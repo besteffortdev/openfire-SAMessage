@@ -1,9 +1,6 @@
 <%--
-    Rules that bridge a room automatically at creation time.
-
-    This is how the plugin covers room *creation*: Openfire's "Create New Room" page is a core
-    precompiled JSP that a plugin cannot add fields to, so instead an admin writes naming rules
-    here once and matching rooms come up already bridged.
+    Naming rules that bridge a room the moment it is created. Openfire's own "Create New Room" page
+    cannot be extended by a plugin, so rules are how room creation is covered.
 --%>
 <%@ page contentType="text/html;charset=UTF-8" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.RoomBinding" %>
@@ -20,13 +17,17 @@
         try {
             direction = RoomBinding.Direction.valueOf(
                 ParamUtils.getStringParameter(request, "direction", RoomBinding.Direction.BOTH.name()));
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException unknown) {
             direction = RoomBinding.Direction.BOTH;
         }
-        defaults.setDefaults(direction, ParamUtils.getBooleanParameter(request, "occupants"));
-        defaults.setRules(rules);
-        successMessage = "Saved " + defaults.rules().size() + " rule(s). "
-            + "These apply to rooms created from now on; existing rooms are unchanged.";
+        try {
+            defaults.setDefaults(direction, ParamUtils.getBooleanParameter(request, "occupants"));
+            defaults.setRules(rules);
+            successMessage = "Saved " + defaults.rules().size() + " rule(s). "
+                + "These apply to rooms created from now on; existing rooms are unchanged.";
+        } catch (RuntimeException e) {
+            errorMessage = failure("save the room rules", e);
+        }
     }
 
     String currentRules = "";
@@ -48,7 +49,7 @@
 <%@ include file="samessage-messages.jspf" %>
 
 <% if (manager == null) { %>
-<p>The SA Message plugin is not running.</p>
+<p>The ATAK bridge is not running; the Openfire log says why.</p>
 <% } else { %>
 
 <p>

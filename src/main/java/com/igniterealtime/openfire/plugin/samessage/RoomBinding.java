@@ -3,12 +3,8 @@ package com.igniterealtime.openfire.plugin.samessage;
 import com.igniterealtime.openfire.plugin.samessage.cot.GeoChatMessage;
 
 /**
- * Ties one Openfire MUC room to one ATAK conversation.
- *
- * <p>The ATAK side is named by a plain string because that is genuinely all ATAK uses: the literal
- * {@code "All Chat Rooms"} for an unaddressed broadcast, or a team name ({@code "Cyan"},
- * {@code "Red"}) for team chat. Teams are the group boundary operators actually work in, which is
- * why a room binds to one rather than to a list of individuals.</p>
+ * Ties one Openfire MUC room to one ATAK conversation: the broadcast {@code "All Chat Rooms"} or a
+ * team name such as {@code "Cyan"}.
  */
 public class RoomBinding {
 
@@ -41,12 +37,7 @@ public class RoomBinding {
 
     public Direction direction = Direction.BOTH;
 
-    /**
-     * Whether mesh contacts appear in the room's occupant list. On by default: seeing who is
-     * actually reachable on the radio side is most of the value of the bridge, and it costs
-     * nothing on the wire — the presence is synthesised locally from SA traffic the plugin is
-     * already receiving.
-     */
+    /** Whether mesh contacts appear in the room's occupant list; costs nothing on the radio link. */
     public boolean showMeshOccupants = true;
 
     /** Per-room outbound cap; 0 means "use the server-wide limit". */

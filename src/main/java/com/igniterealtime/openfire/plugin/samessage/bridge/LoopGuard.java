@@ -7,27 +7,12 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Stops the bridge from re-injecting its own traffic, and from injecting the same message twice.
- *
- * <p>Two independent mechanisms, because either one alone has a hole:</p>
- * <ul>
- *   <li><strong>Identity.</strong> Every event the bridge sends carries a UID under a known prefix
- *       and a {@code <_flow-tags_>} marker. Either is enough to recognise our own transmission
- *       echoed back — by multicast loopback, by a repeater on the mesh, or by a second bridge on
- *       the same segment. The flow tag survives a relay that rewrites UIDs; the prefix survives a
- *       relay that strips unknown detail elements.</li>
- *   <li><strong>Recency.</strong> ATAK retransmits chat messages that go unacknowledged, and a
- *       mesh with overlapping radio coverage delivers the same datagram more than once. Message
- *       UIDs seen recently are suppressed so a room does not fill with duplicates.</li>
- * </ul>
- *
- * <p>The recency cache is bounded in both size and age: unbounded would be a slow memory leak on a
- * busy segment, and entries have to expire or a legitimate ATAK message id reuse would be
- * swallowed hours later.</p>
+ * Stops the bridge from relaying its own traffic back in, and from relaying a message twice. Our
+ * events are recognised by UID prefix or flow tag; duplicates by a bounded cache of recent UIDs.
  */
 public class LoopGuard {
 
-    /** Deliberately generous — a retransmit cycle is seconds, so a minute covers it comfortably. */
+    /** A retransmit cycle is seconds, so a minute covers it comfortably. */
     private static final long SEEN_TTL_MILLIS = 60_000L;
 
     /** Caps memory on a busy segment. Well above any plausible per-minute chat volume. */
@@ -65,8 +50,7 @@ public class LoopGuard {
 
         String prefix = uidPrefix;
         if (prefix != null && !prefix.isEmpty() && event.uid != null) {
-            // Matches both a plain SA-style uid ("OPENFIRE.abc123") and the composite GeoChat form
-            // ("GeoChat.OPENFIRE.abc123.<room>.<msgId>").
+            // Both a plain SA uid ("OPENFIRE.abc123") and a GeoChat one ("GeoChat.OPENFIRE.abc123.<room>.<id>").
             if (event.uid.startsWith(prefix) || event.uid.startsWith("GeoChat." + prefix)) return true;
         }
         return false;

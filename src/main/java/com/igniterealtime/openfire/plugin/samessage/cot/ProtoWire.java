@@ -4,19 +4,9 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Minimal protobuf wire-format reader and writer — just the four wire types the TAK messages
- * actually use.
- *
- * <p>The alternative was pulling in protobuf-java, which Openfire deliberately keeps off its
- * classpath (its POM excludes {@code com.google.protobuf:protobuf-java} from the MySQL connector),
- * so it would have to be bundled in the plugin's {@code lib/} along with a protoc binary in the
- * build. The whole TAK schema is ten flat proto3 messages of strings, doubles and varints with no
- * repeated fields, no maps, no oneofs and no groups, so hand-decoding it costs less than carrying
- * that dependency — and keeps offline builds working.</p>
- *
- * <p>The reader is written defensively: every length and every field it reads comes from an
- * unauthenticated datagram off a shared radio segment, so a malformed or hostile packet must fail
- * as a {@link CotParseException} rather than an unchecked exception or a huge allocation.</p>
+ * A minimal protobuf wire-format reader and writer for the four wire types TAK uses, so the plugin
+ * needs no protobuf-java. The reader fails malformed input as a {@link CotParseException}, never with
+ * an unchecked exception or an allocation sized by the sender.
  */
 final class ProtoWire {
 
@@ -32,13 +22,12 @@ final class ProtoWire {
     private ProtoWire() {
     }
 
-    // ── reading ─────────────────────────────────────────────────────────────────
-
     /** A cursor over one length-delimited region of a buffer. */
     static final class Reader {
         private final byte[] buf;
         private int pos;
         private final int end;
+        private int lastWireType;
 
         Reader(byte[] buf, int offset, int length) {
             this.buf = buf;
@@ -54,10 +43,7 @@ final class ProtoWire {
             return pos;
         }
 
-        /**
-         * Reads the next tag. Returns the field number; the wire type is left in
-         * {@link #lastWireType()}. Callers loop on {@link #hasMore()}.
-         */
+        /** Reads the next tag and returns its field number; the wire type is left in {@link #lastWireType()}. */
         int readTag() throws CotParseException {
             long tag = readVarint();
             lastWireType = (int) (tag & 0x07);
@@ -65,8 +51,6 @@ final class ProtoWire {
             if (field == 0) throw new CotParseException("protobuf: field number 0");
             return field;
         }
-
-        private int lastWireType;
 
         int lastWireType() {
             return lastWireType;
@@ -129,11 +113,7 @@ final class ProtoWire {
                     if (end - pos < 8) throw new CotParseException("protobuf: truncated fixed64");
                     pos += 8;
                 }
-                // Read the length into a local first. "pos += readLength()" would be wrong:
-                // Java evaluates the left operand of a compound assignment before the call, so
-                // the length varint's own bytes get counted a second time and the cursor lands
-                // mid-field. That misalignment then decodes garbage as plausible-looking tags
-                // rather than failing outright.
+                // Not "pos += readLength()": Java reads pos before the call, so the varint would count twice.
                 case WIRE_LENGTH -> {
                     int len = readLength();
                     pos += len;
@@ -142,20 +122,13 @@ final class ProtoWire {
                     if (end - pos < 4) throw new CotParseException("protobuf: truncated fixed32");
                     pos += 4;
                 }
-                // Wire types 3 and 4 are the deprecated proto2 group markers; TAK never emits
-                // them and there is no way to know a group's length, so a decode cannot continue.
+                // Wire types 3 and 4 are proto2 groups, which carry no length, so the decode cannot continue.
                 default -> throw new CotParseException("protobuf: unsupported wire type " + lastWireType);
             }
         }
     }
 
-    // ── writing ─────────────────────────────────────────────────────────────────
-
-    /**
-     * An append-only buffer. Proto3 omits fields holding their default value, and every
-     * {@code write*} here enforces that — so an empty callsign or a zero battery level costs no
-     * bytes on the wire, which is the whole point on a radio link.
-     */
+    /** An append-only buffer. Like proto3, it omits every field that holds its default value. */
     static final class Writer {
         private final ByteArrayOutputStream out = new ByteArrayOutputStream(256);
 

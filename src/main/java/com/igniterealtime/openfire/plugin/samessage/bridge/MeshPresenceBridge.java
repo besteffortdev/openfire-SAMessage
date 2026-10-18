@@ -9,23 +9,14 @@ import org.slf4j.LoggerFactory;
 import org.xmpp.packet.JID;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 
 /**
- * Makes mesh operators occupants of the rooms that follow their conversation.
- *
- * <p>Seeing who is actually on the air is most of the practical value of the bridge — an XMPP user
- * can tell at a glance whether the person they need is reachable — and it costs nothing on the
- * radio link, because the roster is built locally from beacons the plugin already receives.</p>
- *
- * <h2>Which contacts appear where</h2>
- * A room bound to {@code "All Chat Rooms"} shows every contact, since that conversation genuinely
- * is everyone on the segment. A room bound to a team shows only contacts on that team, which keeps
- * a team room's roster meaningful rather than listing the whole mesh.
- *
- * <p>This class decides <em>who belongs where</em> and nothing else; {@link MucInjector} owns the
- * mechanics of getting them in and out of a room.</p>
+ * Decides which mesh contacts belong in which rooms and contact lists, and keeps them there as
+ * contacts appear, change and expire. A room bound to "All Chat Rooms" shows every contact; a team
+ * room shows that team. {@link MucInjector} does the joining and leaving.
  */
 public class MeshPresenceBridge implements MeshContactRegistry.Listener {
 
@@ -47,7 +38,7 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
     @Override
     public void onContactAppeared(MeshContact contact) {
         for (RoomBinding binding : bindings.all()) {
-            if (shows(binding, contact)) {
+            if (showsTeam(binding, contact.team)) {
                 injector.announce(binding.roomJid, contact.uid, contact.displayName(), statusOf(contact));
             }
         }
@@ -55,20 +46,16 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
     }
 
     /**
-     * A callsign or team change.
-     *
-     * <p>A rename is a genuine change of address, because the callsign <em>is</em> the JID node.
-     * The old one has to be withdrawn explicitly and under the previous callsign — announcing the
-     * new name alone would join a second occupant and strand the first, since nothing would match
-     * its address any more.</p>
+     * A callsign or team change. A rename changes the contact's address, so the old one is withdrawn
+     * under the previous callsign before the new one is announced.
      */
     @Override
     public void onContactUpdated(MeshContact contact, String previousCallsign, String previousTeam) {
         boolean renamed = previousCallsign != null && !previousCallsign.equals(contact.displayName());
 
         for (RoomBinding binding : bindings.all()) {
-            boolean showsNow = shows(binding, contact);
-            boolean showedBefore = showedUnder(binding, previousTeam);
+            boolean showsNow = showsTeam(binding, contact.team);
+            boolean showedBefore = showsTeam(binding, previousTeam);
 
             if (renamed && showedBefore) {
                 injector.leave(binding.roomJid, contact.uid, previousCallsign);
@@ -81,8 +68,7 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
             }
         }
 
-        // A rename is a change of address on the roster too, and in the same direction: the old one
-        // has to go before the new one arrives, or the contact appears twice under both names.
+        // The same on the roster: the old address goes first, or the contact shows under both names.
         if (renamed) {
             JID previous = injector.jidFor(contact.uid, previousCallsign);
             if (previous != null) {
@@ -102,13 +88,10 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
         JID jid = injector.jidFor(contact.uid, contact.displayName());
         if (jid != null) {
             roster.remove(jid);
-            // Pushed rather than left to be discovered: nothing probes for a contact that has gone,
-            // so without this the operator stays showing as on the air in every roster forever.
+            // Pushed, because nothing probes for a contact that has gone.
             announce(jid, null);
         }
     }
-
-    // ── roster sharing ──────────────────────────────────────────────────────────
 
     /** Makes one contact visible in rosters, and tells anyone watching that they are on the air. */
     private void share(MeshContact contact) {
@@ -120,82 +103,48 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
 
     /** Brings the roster group in line with everyone currently on the air. */
     public void syncRoster() {
-        List<JID> live = new ArrayList<>();
-        for (MeshContact contact : contacts.all()) {
-            JID jid = injector.jidFor(contact.uid, contact.displayName());
-            if (jid != null) live.add(jid);
-        }
-        roster.retainOnly(live);
-        for (MeshContact contact : contacts.all()) {
+        Collection<MeshContact> live = contacts.all();
+        roster.retainOnly(injector.jidsFor(live));
+        for (MeshContact contact : live) {
             JID jid = injector.jidFor(contact.uid, contact.displayName());
             if (jid != null) announce(jid, statusOf(contact));
         }
     }
 
-    /**
-     * Tells everyone the roster made interested in this address whether the contact is on the air.
-     *
-     * <p>Unlike a room, which delivers presence to its occupants itself, a roster contact's
-     * availability is ours to publish. A status of null means gone.</p>
-     */
+    /** Publishes a roster contact's availability to everyone who asked about it; null status means gone. */
     private void announce(JID contactJid, String status) {
         MeshComponent component = injector.component();
         if (component == null) return;
         try {
             component.broadcastPresence(contactJid, status);
-        } catch (Exception e) {
-            Log.debug("could not publish presence for {}: {}", contactJid, e.getMessage());
+        } catch (RuntimeException e) {
+            // One step of a contact event: the room and roster updates around it still go ahead.
+            Log.debug("could not publish presence for {}", contactJid, e);
         }
     }
 
     /** Reports every mesh contact as gone. Used on shutdown, before the domain is given up. */
     public void withdrawPresence() {
         MeshComponent component = injector.component();
-        if (component == null) return;
-        List<JID> all = new ArrayList<>();
-        for (MeshContact contact : contacts.all()) {
-            JID jid = injector.jidFor(contact.uid, contact.displayName());
-            if (jid != null) all.add(jid);
-        }
-        try {
-            component.withdrawPresence(all);
-        } catch (Exception e) {
-            Log.warn("could not withdraw mesh presence on shutdown", e);
-        }
+        if (component != null) component.withdrawPresence(injector.jidsFor(contacts.all()));
     }
 
     /**
-     * Brings one room's roster in line with the current mesh: joins every contact that belongs
-     * there and is not already in.
-     *
-     * <p>Called when a binding is saved and when a real user joins. The latter is not about
-     * delivering presence — the room does that for a joining client by itself now — but about
-     * self-healing: a contact whose join was refused earlier (a nickname clash that has since
-     * cleared, a room that was locked) gets another chance without waiting for its next beacon.</p>
+     * Brings one room's mesh occupants in line with the mesh: removes those who no longer belong and
+     * joins those who do. Runs when a binding is saved and when a real user joins.
      */
     public void syncRoom(String roomJid) {
         RoomBinding binding = bindings.forRoom(roomJid);
-        // An unbound room is left alone rather than swept: this runs on every join in every room on
-        // the server, and a room the bridge has nothing to do with should cost nothing. Unbinding a
-        // room withdraws its contacts at the point the binding is removed.
+        // Runs on every join in every room, so an unbound room costs nothing.
         if (binding == null) return;
 
         List<MeshContact> belong = new ArrayList<>();
         for (MeshContact contact : contacts.all()) {
-            if (shows(binding, contact)) belong.add(contact);
+            if (showsTeam(binding, contact.team)) belong.add(contact);
         }
 
-        // Both halves of the reconciliation, in this order: a room re-pointed from one team to
-        // another has to lose the old team before it gains the new one, or a callsign present on
-        // both teams collides with itself and gets a disambiguating suffix it does not need.
-        // Comparing whole addresses also sweeps out anyone still sitting here under a callsign they
-        // have since changed, which is the backstop for a rename this process did not see.
-        List<JID> keep = new ArrayList<>();
-        for (MeshContact contact : belong) {
-            JID jid = injector.jidFor(contact.uid, contact.displayName());
-            if (jid != null) keep.add(jid);
-        }
-        injector.retainOnly(roomJid, keep);
+        // Removals first, or a callsign on both the old and new team collides with itself.
+        injector.retainOnly(roomJid, injector.jidsFor(belong));
         for (MeshContact contact : belong) {
             injector.announce(roomJid, contact.uid, contact.displayName(), statusOf(contact));
         }
@@ -207,13 +156,13 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
         for (RoomBinding binding : bindings.all()) {
             try {
                 syncRoom(binding.roomJid);
-            } catch (Exception e) {
+            } catch (RuntimeException e) {
                 Log.warn("could not sync the mesh roster into {}", binding.roomJid, e);
             }
         }
         try {
             syncRoster();
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             Log.warn("could not sync the shared contact-list group", e);
         }
     }
@@ -223,19 +172,11 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
         injector.withdrawFrom(roomJid);
     }
 
-    private boolean shows(RoomBinding binding, MeshContact contact) {
+    /** Whether a room shows contacts on this team: a broadcast room shows every team, a team room its own. */
+    private static boolean showsTeam(RoomBinding binding, String team) {
         if (binding == null || !binding.enabled || !binding.showMeshOccupants) return false;
         if (!binding.direction.allowsIngress()) return false;
-        if (binding.isBroadcast()) return true;
-        return sameTeam(binding.chatroom, contact.team);
-    }
-
-    /** Whether the contact would have been shown in this room under a previous team. */
-    private boolean showedUnder(RoomBinding binding, String previousTeam) {
-        if (binding == null || !binding.enabled || !binding.showMeshOccupants) return false;
-        if (!binding.direction.allowsIngress()) return false;
-        if (binding.isBroadcast()) return true;
-        return sameTeam(binding.chatroom, previousTeam);
+        return binding.isBroadcast() || sameTeam(binding.chatroom, team);
     }
 
     /** Team names arrive with inconsistent capitalisation across ATAK versions. */

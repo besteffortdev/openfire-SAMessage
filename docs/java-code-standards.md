@@ -1,14 +1,17 @@
 # Java code standards for this project
 
 The same standard the sister Openfire-federation plugin is reviewed against (its own copy lives at
-`docs/java-code-standards.md` in that repo), re-derived against *this* codebase. Two halves that
-answer two different questions:
+`docs/java-code-standards.md` in that repo), re-derived against *this* codebase. Three parts:
 
 - **Part 1 — what goes wrong.** The ranked list of the most-cited complaints about AI-generated
   Java (2022–2026). Failure-driven; it tells you what to look for in a review.
 - **Part 2 — what good looks like.** The widely-agreed Java canon — Oracle, Google, *Effective
   Java*, SEI CERT, OWASP, SonarSource — plus the professional-ethics codes that have concrete
   code-level consequences. Rule-driven; it tells you what to write in the first place.
+- **Part 3 — house rules.** The comment, readability and error-handling rules the 0.3.4 pass
+  applied to every file, each with its source, and how that pass was verified.
+
+The reasoning behind individual design decisions is in [design-notes.md](design-notes.md).
 
 Every Part 2 item carries this repo's status: **PASS** (checked, don't re-fix), **GAP** (real,
 actionable), **JUSTIFIED** (deviates knowingly, reason recorded), or **N/A**.
@@ -83,10 +86,11 @@ pass**. Treat a "violation" of one as a prompt to justify the trade-off, never a
 | Rule | Status here |
 |---|---|
 | **ERR07-J** Do not throw `RuntimeException`, `Exception`, or `Throwable` (Sonar S112) | **FIXED in 0.3.0** — `CotXml.reader()` declared `throws Exception` where its sibling `SAMessageFileConfig.hardenedReader()` already declared `throws SAXException`. Now zero `throws Exception` in the tree. |
-| **ERR07-J (catch side)** Do not catch `Exception` where a narrower type exists | **MOSTLY COMPLIANT — the raw count is misleading.** See the classification below. Two genuine narrowings landed in 0.3.0; the rest are deliberate isolation barriers. |
+| **ERR07-J (catch side)** Do not catch `Exception` where a narrower type exists | **PASS since 0.3.4** — no `catch (Exception)` is left (there were 43). Checked exceptions are caught by name; the deliberate isolation barriers are spelled `catch (RuntimeException)` and listed below and in Part 3. |
 | **TPS03-J** Tasks in a thread pool must not fail silently | **FIXED in 0.3.0** — see below. This was the one real robustness defect the audit found. |
-| **ERR00-J** Never suppress or ignore a checked exception | **PASS** — no empty catch blocks. Every catch logs or converts. |
-| **ERR01-J / IDS15-J** An exception must not expose sensitive info across a trust boundary | **PASS** — nothing is reported back onto the mesh. A failed decode drops the datagram silently; the mesh gets no oracle. |
+| **ERR00-J** Never suppress or ignore a checked exception | **PASS** — no empty catch blocks. Every catch logs, converts or returns a named fallback, and since 0.3.4 every log call passes the exception itself, so its stack trace survives (Sonar S1166; 18 calls had passed only the message). |
+| **ERR01-J / IDS15-J** An exception must not expose sensitive info across a trust boundary | **PASS** — nothing is reported back onto the mesh. A failed decode drops the datagram silently; the mesh gets no oracle. Since 0.3.4 the admin pages show a fixed message and log the details, where they used to show the exception's own text and log nothing. |
+| **ERR03-J** Restore prior object state on method failure | **FIXED in 0.3.4** — a plugin start that failed part-way left what it had registered (MUC listener, mesh component, scheduler) running while the log said "inactive". It is now stopped first; see Part 3, "Plugin start". |
 | **ERR04-J / ERR05-J** Never complete abruptly from `finally` | **PASS** |
 | **EJ Item 69** Use exceptions only for exceptional conditions | **PASS** — `CotXml.parseTime` returns 0 for unparseable input rather than throwing; malformed datagrams are an expected condition on a radio link, not an exception. |
 
@@ -108,18 +112,28 @@ visibly uniform across all three rather than being a property each task has to r
 lost its now-redundant inner catch. **This is the one place in the codebase where a broad catch is
 not a smell but the requirement** — do not "narrow" it.
 
-#### On the 42 broad catches — classify before touching any
+#### The broad catches — classified in 0.3.0, spelled out in 0.3.4
 
-Measured, not counted. The verdict matches the sister project's:
+0.3.0 measured the 42 broad catches rather than counting them, and found that nearly all were
+deliberate isolation barriers. 0.3.4 kept the barriers and changed how they are written. A barrier
+now reads `catch (RuntimeException)`, which says what it means, instead of `catch (Exception)`, which
+claimed checked exceptions that nothing in the `try` could throw. A catch guarding nothing that can
+throw was removed. Three listener loops became one, and six shutdown steps now share `stopStep`. The
+33 that remain in the Java code:
 
-| Category | Roughly | Verdict |
+| Category | Sites | Verdict |
 |---|---|---|
-| Guards a whole method calling Openfire internals from a plugin/component thread — `SAMessagePlugin.initializePlugin`/`destroyPlugin`, `MeshComponent.process`, `register`/`unregister`, the shutdown steps in `SAMessageManager.stop` | 10 | **Must stay broad.** An exception escaping `MeshComponent.process` reaches Openfire's component dispatcher; one escaping a shutdown step abandons the remaining steps and strands mesh occupants in rooms until the server restarts. |
-| The scheduled-task barrier (`guarded`) | 1, covering 3 tasks | **Must stay broad** — required by TPS03-J, as above. |
-| Per-item barrier inside a loop: registry listeners, room bindings, per-user beacons, per-binding load | 8 | **Deliberate.** One bad contact, room or stored binding must not abort the batch. |
-| Guards Openfire-API or in-memory work that **declares no checked exception** — most of `MeshRosterGroup` (`group.getMembers().add/remove` writes through to the group provider and fails *unchecked* on a read-only provider), `isRoom`, the presence helpers | ~21 | **Nothing to narrow to.** "Narrowing" would mean `catch (RuntimeException)`, which is not an improvement. |
-| Converts hostile input into a domain exception — `CotXml.parse`, `parseDetailFragment` | 2 | **Must stay broad**, and now says so in a comment. dom4j may surface a malformed document unchecked; every failure has to leave as `CotParseException` or a hostile packet reaches the receive loop as a `RuntimeException` instead of a dropped datagram. |
-| Genuinely narrowable | 2 | **Both fixed in 0.3.0.** `SAMessageManager.ourContactUid` → `NoSuchAlgorithmException` (matching `MeshComponent.shortHash`, which already did); `RoomDefaults.Rule.matches` → `PatternSyntaxException`. |
+| Plugin and component entry points — `SAMessagePlugin.initializePlugin` (with its rollback) and `destroyPlugin`, `MeshComponent.processPacket` | 4 | **Must stay.** An exception escaping `processPacket` reaches Openfire's router on every packet; the start barrier is what keeps the admin pages loaded (Part 3). |
+| Shutdown steps — `SAMessageManager.stopStep` (six steps), `MucInjector.stop`, `MeshComponent.unregister` (two) | 4 | **Must stay.** One failed step must not abandon the rest and strand mesh occupants in rooms until the server restarts. |
+| Scheduled and queued task bodies — `guarded` (three tasks), `MucEventBridge.later` | 2 | **Must stay** — required by TPS03-J, as above. |
+| One step of an event — the `MucEventBridge` message and room callbacks, `MeshPresenceBridge.announce`, `GeoChatEgress.indexUsers` at start | 5 | **Deliberate.** The step fails alone and is logged with its context. |
+| One item of a loop — registry listeners, stored and synced room bindings, per-user beacons | 5 | **Deliberate.** One bad contact, room or stored binding must not abort the batch. |
+| Group-provider calls in `MeshRosterGroup` — `group.getMembers().add/remove` writes through to the provider and fails *unchecked* on a read-only one | 7 | **Nothing to narrow to.** The API declares nothing; the one checked type, `GroupNameInvalidException`, is caught by name. |
+| Receive paths — the decoder and listener calls in `MulticastTransport` and `UnicastCotServer` | 4 | **Must stay.** The decoder barrier also catches `StackOverflowError` by name (section B). |
+| Hostile input converted to a domain exception — `CotXml.parse`, `parseDetailFragment` | 2 | **Must stay**, now written `catch (SAXException \| DocumentException \| RuntimeException)`: dom4j may report a malformed document unchecked, and every failure has to leave as `CotParseException`. |
+
+The admin pages have five more, one per action, each showing a fixed message and logging the
+exception in full.
 
 **Lesson worth keeping:** a linter count of "broad catches" is a prompt to look, not a defect total.
 In a server plugin, the boundary where your code is called by someone else's event loop is exactly
@@ -130,7 +144,7 @@ where a broad catch belongs. A mechanical sweep here would be a regression.
 
 | Rule | Status here |
 |---|---|
-| **IDS03-J** Do not log unsanitized user input (log forging) | **FIXED in 0.3.0 — the headline finding.** See below. |
+| **IDS03-J** Do not log unsanitized user input (log forging) | **FIXED in 0.3.0 — the headline finding**, and four sites it missed in 0.3.4. See below. |
 | **IDS17-J** Prevent XML external entity attacks | **PASS** — both `SAXReader` factories disable DOCTYPE declarations and both external-entity classes outright. `CotXml`'s matters far more than its sister's: `SAMessageFileConfig` parses admin-owned `openfire.xml`, but `CotXml` parses **anonymous datagrams**, where XXE and billion-laughs are live, unauthenticated attacks. Verified; do not "harden" again. |
 | **IDS16-J** Prevent XML injection | **PASS** — CoT is built through dom4j `Element`/`addAttribute`, never string-concatenated. |
 | **IDS00-J** Prevent SQL injection | **N/A** — no direct SQL. |
@@ -202,6 +216,19 @@ name from `openfire.xml`, and a node already through `nodeFor` are clean by cons
 those would only obscure where the real boundary is. `MeshComponent.reportRefusal` logs
 `presence.getTo().getNode()` and is deliberately left unwrapped for exactly that reason.
 
+**0.3.4 found four sites the 0.3.0 sweep missed**, by reading every log call in the mesh-facing
+packages rather than searching for the obvious field names:
+- `MeshContactRegistry` logged a failing listener's contact as the raw `contact.uid`, on appearance
+  and on update. Expiry already used `LogSafe`; the three loops are now one and log the
+  self-sanitising `MeshContact`.
+- `GeoChatEgress` logged a direct message's recipient callsign raw, both in its rate-limit warning
+  and in its send log. The callsign comes from the mesh contact.
+
+`CotEvent`, `TakControl` and `GeoChatMessage` now render safely by construction, as `MeshContact`
+already did. Nothing logs them today, so this guards the next call site. `GeoChatMessage` also leaves
+its text out of the rendering, so no log line can carry a message body (ACM 1.6). `LogSafeTest`
+covers all four renderings.
+
 ### C. Concurrency
 *CERT VNA/LCK/THI/TSM, Effective Java ch. 11*
 
@@ -214,6 +241,7 @@ those would only obscure where the real boundary is. `MeshComponent.reportRefusa
 | **EJ Item 78** Synchronize access to shared mutable data | **FIXED in 0.3.1** — `MeshContact`'s cross-thread fields are `volatile` and the registry is a `ConcurrentHashMap`, but `MulticastTransport.endpoints` was a plain `ArrayList` that `start`/`stop` rewrote under the lock while `send`/`stats` read it without one. Every settings save restarts the transport, so a room message relayed at that moment could throw `ConcurrentModificationException` (caught and logged by the egress barrier; the message was dropped). The list is now replaced whole, never mutated. `MulticastTransportTest.survivesRestartUnderLoad` failed on every run against 0.3.0. |
 | **Bounded shutdown** | **FIXED in 0.3.1** — `UnicastCotServer.stop` closed only the listening socket, so an open connection lived on until its 120 s idle timeout and could hand one more frame to the listener after the bridge was switched off. `stop` now closes every accepted connection, and a frame read during the stop is dropped. Covered by `UnicastCotServerTest`. |
 | **EJ Item 80** Prefer executors and tasks to threads | **PASS** — `ScheduledExecutorService` throughout; `MucEventBridge` moves listener work off the MUC dispatch thread deliberately. |
+| **FIO04-J** Release resources when they are no longer needed | **FIXED in 0.3.4** — when a start failed after joining one group, the cleanup closed a socket only if leaving its group succeeded; it now closes it in a `finally`. `stop()` had a second, unreachable cleanup pass that is gone. |
 
 ### D. API and object design
 *Effective Java ch. 2–6, CERT OBJ/MET*
@@ -251,12 +279,14 @@ The one thing that *is* enforced: `toString()` is log-safe and `displayName()` i
 | **S1128** No unused imports | **PASS** |
 | **S3740** No raw types | **PASS** |
 | **Wildcard imports** | **PASS** — zero. |
+| **Fully qualified names in code** | **FIXED in 0.3.4** — 15 (`java.util.Objects`, `java.io.InputStream`, `java.math.BigDecimal`, …) replaced by imports, in the JSPs too. |
+| **S1144** No unused members | **FIXED in 0.3.4** — five removed: `UnicastCotServer.DEFAULT_PORT`, `CotEvent.TYPE_TAK_PROTOCOL_SUPPORT`, `MeshContactBeacon.announcedCount`, `GeoChatEgress.isOurUid`, `TakProtobuf.TypedDetail.isNumeric`. |
 | **Parameterized logging** | **PASS** — zero concatenated `Log.*` calls. |
 | **S1192** String literals should not be duplicated | **Acceptable, watch it.** The worst offenders are 9 × `"true"`, 8 × `"chatroom"`, 7 × `"uid"`/`"direction"`. The CoT protocol vocabulary is already hoisted into `TakProtobuf`'s field table and `CotXml`'s constants, which is the part that matters — in the large-scale Sonar fault-prediction study S1192 was the **single strongest predictor of faults** among 174 rules despite being rated a minor smell. Do not blindly merge the rest: `"uid"` names both a CoT attribute and a config key, and hoisting those together would couple vocabularies that are free to diverge. |
-| **Cognitive complexity** | **Acceptable** — no god methods; the largest class is `MeshComponent` at ~620 lines, and it is a dispatcher whose branches are each short. |
+| **Cognitive complexity** | **Improved in 0.3.4** — methods over 40 lines went from 17 to 7, split at their natural steps (Part 3); what remains is the composition root `SAMessageManager.start` and a few linear builders. The largest class is `SAMessageFileConfig` at 552 lines, a set of small per-section appliers; `MeshComponent` went from 623 lines to 454. |
 | **Naming conventions** | **PASS** |
 | **`.editorconfig` compliance** | **PASS** — 4-space indent, spaces not tabs, LF, UTF-8, final newline. |
-| **Javadoc with `@param`/`@return`/`@throws`** | **Partial, and deliberately so** — class-level javadoc is unusually good and explains *why* (`MeshComponent`'s "Why this exists" and "Most of what it receives is discarded" sections are the model). Method-level tags are sparse on internal helpers. Complaint #7 is comment *noise*; this repo has the opposite problem, which is the better one to have. |
+| **Javadoc with `@param`/`@return`/`@throws`** | **Rewritten in 0.3.4** to Part 3's rules: a class summary of one to three sentences, a one- or two-line method summary, and tags only where they add to it. The long explanations that 0.3.0 held up as the model moved to [design-notes.md](design-notes.md); comment lines went from 2,294 to 924. |
 
 ### F. Professional obligations that show up in the code
 *ACM Code of Ethics; ACM/IEEE-CS Software Engineering Code of Ethics*
@@ -267,10 +297,140 @@ These are not style. Each has a specific, checkable code consequence.
 |---|---|---|
 | **ACM 1.2 — Avoid harm** | Security controls fail closed, not open. | **PASS** — everything outward ships off; a decode failure drops the datagram rather than passing it on. |
 | **ACM 1.3 — Be honest and trustworthy** | The UI must never claim something the code did not do. | **PASS** — the settings page reports the `HybridGroupProvider` prerequisite rather than failing silently. |
-| **ACM 1.6 — Respect privacy** | Do not log message bodies or user content. | **GAP, small but real** — `GeoChatIngress` logs a sender and chatroom but not the body, which is right. But this plugin *beacons XMPP users onto a public radio segment* when `meshPresence` is on. That is the privacy question here, and it is addressed by design (opt-in, only while in conversation, TTL-expiring, account directory never beaconed) rather than by a log rule. Worth re-reading whenever that path changes. |
-| **ACM 2.5 / SE 3.10 — Adequate testing** | Automated tests proportionate to risk. | **PASS — and this is where the two repos differ most.** 172 tests across 15 classes, covering the codec round trip, framing, nickname derivation, contact expiry, protocol negotiation and now log forging. The sister plugin's largest gap is this repo's strongest area; refactors here can be verified by running them, not by diffing constant pools. |
-| **SE 3.11 — Document known limitations** | Document what does *not* work. | **PASS** — README § Status lists the two open items, including one explicitly "not confirmed against how ATAK parses the field". |
+| **ACM 1.6 — Respect privacy** | Do not log message bodies or user content. | **GAP, small but real** — no log call carries a message body, and since 0.3.4 `GeoChatMessage.toString` leaves the body out too, so none can by accident. But this plugin *beacons XMPP users onto a public radio segment* when `meshPresence` is on. That is the privacy question here, and it is addressed by design (opt-in, only while in conversation, TTL-expiring, account directory never beaconed) rather than by a log rule. Worth re-reading whenever that path changes. |
+| **ACM 2.5 / SE 3.10 — Adequate testing** | Automated tests proportionate to risk. | **PASS — and this is where the two repos differ most.** 178 tests across 16 classes, covering the codec round trip, framing, nickname derivation, contact expiry, protocol negotiation, log forging and the listener barrier. Refactors here can be verified by running them. |
+| **SE 3.11 — Document known limitations** | Document what does *not* work. | **PASS** — README § Status lists the three open items, including one explicitly "not confirmed against how ATAK parses the field". |
 | **SE 6.07 / 8.02 — Be accurate about your software** | Release notes state what was verified and what was not. | **PASS** — "confirmed against real ATAK/WinTAK clients" is scoped to the paths actually tested. |
+
+---
+
+## Part 3 — House rules for comments, readability and error handling
+
+Written for the 0.3.4 pass, which applied them to every Java file and admin page. They are the
+sister plugin's rules (Part 3 of its own copy of this document), so the two codebases read alike.
+Each rule names its source; where the sources disagree, the choice made here is stated.
+
+### Comments
+
+| Rule | Source |
+|---|---|
+| Every class opens with a Javadoc of one to three sentences: what it is for and where it fits. | Google 7.3 |
+| A method gets a one- or two-line summary fragment ("Returns…", "Whether…") unless it is self-explanatory, like a plain getter. | Google 7.2, 7.3.1 |
+| `@param`, `@return` and `@throws` only when they say something the summary does not. | Google 7.3.1 |
+| An inline comment explains a non-obvious *why*, in one line. It never restates what the code says. | Atwood, "Code tells you how, comments tell you why"; *Clean Code* ch. 4 |
+| No banner or section-marker comments, no change history, no commented-out code. History lives in git and in `docs/`. | *Clean Code* ch. 4; Sonar S125 |
+| An empty `catch` names its variable `ignored` and says in one line why doing nothing is right; a catch that returns a fallback names what it caught (`notANumber`, `unknown`). | Google 6.2; CERT ERR00-J |
+
+The reasoning the long comments carried moved to [design-notes.md](design-notes.md), so nothing
+learned the hard way was lost. Examples: why mesh operators are real occupants, why expiry ignores
+the sender's clock, and why a failed start stays loaded.
+
+Applied:
+- Main code: comment lines went from 2,294 to 924 (28.8% to 14.3% of the Java), and `//` lines
+  from 315 to 99.
+- Tests: comment lines went from 352 to 269.
+
+The comment pass was verified before any code changed, in two independent ways:
+- every compiled class was compared with `javap -c -p`: 60 main, 47 test;
+- every source file was compared token by token, with comments and whitespace removed: 50 files.
+
+Both were identical, so it changed nothing but comments.
+
+### Readability
+
+| Rule | Source |
+|---|---|
+| A class has one job and is named for it (class map below). | *Clean Code* ch. 10 |
+| A method does one thing. Guard clauses and early returns instead of nesting; a long method is split at its natural steps. | Sonar S3776 (cognitive complexity), S138 |
+| Names say what a thing is: `transmit`, `upsert`, `showsTeam`, `pauseAfterFailure`. | *Clean Code* ch. 2 |
+| No duplication: a rule that exists twice drifts apart. | Sonar S1192; DRY, weighed against KISS as noted in Part 2 |
+| No dead code, unused imports, wildcard imports or fully qualified names in code. | Sonar S1144, S1128, S2208 |
+| Lines of at most 120 columns. Google uses 100; 120 is this repo's existing width and IntelliJ's default. | Sonar S103 |
+
+Applied:
+- **Duplication removed:**
+  - three copies of the SHA-256 digest became `Sha256.hexPrefix`;
+  - the two outbound send paths share `GeoChatEgress.transmit`;
+  - the contact registry's beacon and chat paths share `upsert`, and its three listener loops share
+    `notifyListeners`;
+  - the room-visibility rule, written twice (`shows`, `showedUnder`), is now `showsTeam`;
+  - three property builders share `register`;
+  - four copies of "the addresses of these contacts" became `MucInjector.jidsFor`.
+- **Long methods split at their steps:**
+  - `GeoChatIngress.handle`: echo check, direct message, rooms;
+  - `MulticastTransport.receiveLoop`: receive, decode, deliver;
+  - `UnicastCotServer.acceptLoop`: accept, admit, start a worker;
+  - `SAMessageFileConfig.applyRoom`: new binding, declared attributes;
+  - `GeoChatMessage.parse` and `toCotEvent`, and `SAMessageManager.startTransport`.
+- **Dead code and fully qualified names:** see section E.
+
+### Error handling
+
+| Rule | Source |
+|---|---|
+| Catch the narrowest type the code can throw; name checked exceptions instead of catching `Exception`. | CERT ERR08-J; Sonar S2221 |
+| A broad `catch (RuntimeException)` is a deliberate isolation barrier, allowed only where an escaping exception would do more harm than the failure itself (list below). | CERT ERR08-J, TPS03-J |
+| Log the exception object, not its message, so the stack trace and cause survive. | Sonar S1166 |
+| Log or rethrow, never both. | Sonar S2139 |
+| Restore the interrupt flag when catching `InterruptedException`. | Sonar S2142 |
+| Never declare `throws Exception`. | CERT ERR07-J; Sonar S112 |
+| Outside callers get a generic error; the details go to the log. | CERT ERR01-J; OWASP Error Handling Cheat Sheet |
+| A failed operation leaves no half-done state behind: undo it, then report it. | CERT ERR03-J; *Effective Java* item 76 |
+| Untrusted values are made safe before they reach the log, and message bodies are never logged. | CERT IDS03-J; OWASP Logging Cheat Sheet; ACM 1.6 |
+| An `Error` is caught only to clean up and rethrow, with one exception: `StackOverflowError` from the decoder, caught by name because it leaves the thread sound. | CERT ERR08-J |
+
+**Where barriers are allowed.** The section A table classifies all 33. In short:
+- **Entry points Openfire calls:** plugin start and stop, and the component's packet handler.
+- **Each shutdown step**, so one failure does not strand mesh occupants in their rooms.
+- **Scheduled and queued task bodies** (TPS03-J): an exception escaping a scheduled task cancels it
+  for good.
+- **One step of an event, and one item of a loop.** The MUC callbacks keep their own barrier although
+  Openfire's dispatcher also wraps each listener, because the plugin's message names the room and
+  what failed.
+- **Group-provider writes**, which fail unchecked on a read-only provider.
+- **The receive paths:** nothing a sender puts in a datagram may end the thread reading that group.
+- **The XML codec**, where hostile input becomes a `CotParseException`.
+- **The admin pages:** a fixed message, and the exception in the log.
+
+**Plugin start.** Openfire registers a plugin's admin pages only after `initializePlugin` returns.
+This was checked in the 5.0.5 `PluginManager.loadPlugin` bytecode: `AdminConsole.addModel` runs
+after it, inside one `catch (Throwable)`. Throwing would therefore take the pages needed to fix the
+configuration with it, so `SAMessagePlugin` stays loaded when the bridge fails to start. Since 0.3.4
+it first stops whatever the partial start registered, attaching any cleanup failure to the original
+with `addSuppressed`, so "loaded but inactive" is now true. An `Error` is rolled back and rethrown.
+
+### Class map
+
+| Class | Responsibility |
+|---|---|
+| `SAMessagePlugin` | Openfire entry point: start, stop, and rollback of a failed start |
+| `SAMessageManager` | Owns the parts and the Openfire hooks: start, stop, reconfiguration, receive dispatch |
+| `SAMessageProperties`, `SAMessageFileConfig` | The settings, and the `<samessage>` block in `openfire.xml` that can declare them |
+| `RoomBinding`, `RoomBindingStore`, `RoomDefaults` | Which room follows which ATAK conversation, and the naming rules applied when a room is created |
+| `MucEventBridge` | The MUC event listener |
+| `LogSafe`, `Sha256` | Log-safe rendering of mesh text; the digest every synthetic identity is derived from |
+| `cot.*` | The CoT model and codecs: XML, protobuf, framing, GeoChat |
+| `net.MulticastTransport`, `net.UnicastCotServer`, `net.ProtocolNegotiator` | The two multicast groups, the TCP reply port, and version negotiation |
+| `mesh.MeshContactRegistry` | Who is on the air, with expiry and caps |
+| `bridge.GeoChatIngress`, `bridge.GeoChatEgress` | Mesh → rooms and XMPP → mesh |
+| `bridge.DirectMessageBridge`, `bridge.MeshContactBeacon` | One-to-one chat, and the beacons that let an operator reply |
+| `bridge.MeshComponent`, `bridge.MucInjector`, `bridge.MeshPresenceBridge`, `bridge.MeshRosterGroup` | Mesh operators as XMPP addresses, room occupants and contact-list entries |
+| `bridge.LoopGuard`, `bridge.RateLimiter` | Echo suppression and load shedding |
+
+### How 0.3.4 was verified
+
+- **Comments:** the bytecode and code-token comparisons above, both identical.
+- **Unit tests:** 178, up from 172, all passing. The new ones cover what changed:
+  - a failing contact listener no longer keeps the other listeners from hearing about a contact;
+  - a rename heard in chat reaches the listeners;
+  - the CoT model's renderings are single-line and leave out the message body;
+  - `Sha256` matches the published test vector, and hashes UTF-8.
+- **Live:** deployed to demo-xmpp, where the plugin unloaded 0.3.3 and loaded 0.3.4. It was then
+  reloaded once more to exercise 0.3.4's own stop path.
+  - Neither the start nor the stop logged a WARN or ERROR.
+  - The properties re-registered without the duplicate-key error a wrong `PLUGIN` name causes.
+  - The bridge is switched off on that server, so the multicast and TCP paths were verified by the
+    socket tests, which ran rather than skipped.
 
 ---
 
@@ -304,9 +464,24 @@ defect — but items 1 and 2 were closer to defects than the audit expected.
    `MeshContactExpiryTest`, `ProtocolNegotiatorTest.peerTableIsBounded` and three new
    `UnicastCotServerTest` cases are each written as the attack.
 
+**Done in 0.3.4** (the presentation pass; rules in Part 3):
+
+9. ~~Cut comments to a class summary and one or two lines per method~~. Comment lines went from 2,294
+   to 924, and the reasoning moved to [design-notes.md](design-notes.md).
+10. ~~Spell every barrier precisely~~ (ERR08-J, S2221). No `catch (Exception)` is left, every
+    exception is logged with its stack trace (S1166), and catches that return a fallback name what
+    they caught (ERR00-J).
+11. ~~Undo a failed plugin start~~ (ERR03-J): see Part 3, "Plugin start".
+12. ~~Give the admin pages a fixed error message~~ (ERR01-J). The exception now goes to the log; it
+    was not written anywhere before.
+13. ~~Close four more log-forging sites~~ (IDS03-J), and make the CoT model render safely by
+    construction (section B).
+14. ~~Close the socket even when leaving its group fails~~ (FIO04-J, section C).
+15. ~~Remove duplication and dead code~~ (S1192, S1144): see Part 3, "Readability".
+
 **Remaining, in order:**
 
-9. **Keep untrusted values out of attribute contexts in the JSPs** (XSS). Today every mesh-supplied
+16. **Keep untrusted values out of attribute contexts in the JSPs** (XSS). Today every mesh-supplied
    value in `samessage-settings.jsp` lands in `<td>` element text, where `escapeHTMLTags` — which
    escapes `<` and `>` and nothing else — is enough. Moving one into an attribute (`title="…"`,
    `value="…"`, an `onclick`, or a JS string) silently stops being safe, because a `"` in a callsign
@@ -315,9 +490,9 @@ defect — but items 1 and 2 were closer to defects than the audit expected.
    `jsArg` / `cssEscape` separate for exactly this reason — that separation is the model, not a
    thing to collapse. **The rule for this repo: element text only, or switch the escaper to match
    the context.**
-10. **Consider private final lock objects** (LCK00-J) in `MeshRosterGroup` and `SAMessageManager`.
+17. **Consider private final lock objects** (LCK00-J) in `MeshRosterGroup` and `SAMessageManager`.
    Low value while both are plugin-internal singletons; revisit if either is ever exposed.
-11. **Watch S1192** as the CoT vocabulary grows. Hoist a literal when it names one concept in more
+18. **Watch S1192** as the CoT vocabulary grows. Hoist a literal when it names one concept in more
    than one file; leave it when two files mean different things by the same word.
 
 ## How 0.3.0 was verified
@@ -343,3 +518,8 @@ passing, before and after. The behavioural changes are covered directly —
 - [Lenarduzzi et al. — Some SonarQube issues have a significant but small effect on faults](https://arxiv.org/pdf/1908.11590)
 - [ACM Code of Ethics and Professional Conduct](https://www.acm.org/code-of-ethics)
 - [ACM/IEEE-CS Software Engineering Code of Ethics](https://www.computer.org/education/code-of-ethics)
+- Robert C. Martin, *Clean Code* (Prentice Hall, 2008) — ch. 2 Meaningful Names, ch. 3 Functions, ch. 4 Comments, ch. 10 Classes
+- [Jeff Atwood — Code Tells You How, Comments Tell You Why](https://blog.codinghorror.com/code-tells-you-how-comments-tell-you-why/)
+- [SonarSource — Cognitive Complexity (G. Ann Campbell)](https://www.sonarsource.com/docs/CognitiveComplexity.pdf)
+- SonarSource rules: [S1166](https://rules.sonarsource.com/java/RSPEC-1166/) · [S2139](https://rules.sonarsource.com/java/RSPEC-2139/) · [S2142](https://rules.sonarsource.com/java/RSPEC-2142/) · [S2221](https://rules.sonarsource.com/java/RSPEC-2221/) · [S3776](https://rules.sonarsource.com/java/RSPEC-3776/)
+- [OWASP Error Handling Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Error_Handling_Cheat_Sheet.html) · [OWASP Logging Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html)

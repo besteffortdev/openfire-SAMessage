@@ -3,6 +3,7 @@ package com.igniterealtime.openfire.plugin.samessage.bridge;
 import org.jivesoftware.openfire.group.Group;
 import org.jivesoftware.openfire.group.GroupAlreadyExistsException;
 import org.jivesoftware.openfire.group.GroupManager;
+import org.jivesoftware.openfire.group.GroupNameInvalidException;
 import org.jivesoftware.openfire.group.GroupNotFoundException;
 import org.jivesoftware.openfire.group.GroupProvider;
 import org.slf4j.Logger;
@@ -17,32 +18,9 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * Puts mesh operators in ordinary users' contact lists, by keeping one shared Openfire group's
- * membership equal to who is currently on the air.
- *
- * <h2>Why a group, and why this group</h2>
- * Openfire's Contact List (Roster) Sharing already does exactly what is wanted here: the members of
- * a shared group appear in the rosters of everyone the group is shared with, and — the part that
- * matters — a roster item that exists <em>only</em> because of a shared group is built in memory
- * and never written to the database. So membership of this group is the whole of a mesh contact's
- * roster presence: add it and the contact appears for everyone, drop it and the contact is gone,
- * with nothing left behind in anyone's stored roster.
- *
- * <p>{@code RosterManager} is itself a {@code GroupEventListener}, so Openfire pushes the roster
- * change to every affected user the moment the membership changes. Nobody has to reconnect.</p>
- *
- * <h2>Nothing is written to LDAP</h2>
- * The obvious reading of "add the mesh users to a group" is to add them to the groups an
- * organisation already has, which on an AD-backed server means either writing to AD or replacing
- * Openfire's group provider with a wrapper that fabricates the extra members. The first is out of
- * scope by instruction; the second is worse than it looks, because {@code provider.group.className}
- * resolves through the thread context classloader and a plugin's class cannot be resolved at boot —
- * every LDAP group would read as empty until the plugin loaded.
- *
- * <p>Openfire's sharing model already separates the two ideas. A group is shared <em>with the users
- * of other groups</em>, so the mesh contacts live in this plugin's own group and the existing LDAP
- * groups are named as the audience. Same result, no AD object is touched, and the group provider is
- * left exactly as the server configured it.</p>
+ * Puts mesh operators in users' contact lists by keeping one plugin-owned, shared Openfire group's
+ * membership equal to who is on the air. Shared-group roster items are never stored per user, and
+ * nothing is written to LDAP: existing groups are only named as the audience.
  */
 public class MeshRosterGroup {
 
@@ -60,16 +38,9 @@ public class MeshRosterGroup {
     /** What visibility was last applied, so it is not rewritten on every contact update. */
     private volatile String appliedVisibility;
 
-    // ── lifecycle ───────────────────────────────────────────────────────────────
-
     /**
-     * Takes ownership of the group and brings it in line with the contacts currently on the air.
-     *
-     * <p>The sweep is the same precaution {@link MucInjector} takes with ghost occupants, for the
-     * same reason and one degree worse: group membership is real database state, so a bridge that
-     * died without emptying the group leaves contacts in everyone's roster indefinitely, with no
-     * mesh behind them. Reconciling against the live roster on every start is what makes that
-     * self-correcting rather than something an admin has to notice.</p>
+     * Takes ownership of the group and reconciles it with the contacts on the air, which also clears
+     * members a bridge that died without stopping left behind.
      *
      * @param keep the full JIDs of contacts that genuinely are on the air right now
      */
@@ -88,21 +59,11 @@ public class MeshRosterGroup {
         Log.info("mesh contacts will appear in rosters through the '{}' group", groupName);
     }
 
-    /**
-     * Empties the group and stops touching it.
-     *
-     * <p>The group itself is left in place: an admin may have pointed other configuration at it,
-     * and an empty shared group is harmless, where deleting one out from under a live server is
-     * not. It is the membership that must not outlive the bridge.</p>
-     */
+    /** Empties the group and stops touching it. The group itself stays, since other settings may name it. */
     public synchronized void stop() {
         if (!enabled) return;
         enabled = false;
-        try {
-            retainOnly(List.of());
-        } catch (Exception e) {
-            Log.warn("could not empty the '{}' roster group", groupName, e);
-        }
+        retainOnly(List.of());
     }
 
     public boolean isEnabled() {
@@ -119,31 +80,19 @@ public class MeshRosterGroup {
         return group == null ? -1 : group.getMembers().size();
     }
 
-    /**
-     * Why roster sharing cannot run, or null when it can.
-     *
-     * <p>Surfaced on the settings page rather than only logged, because the one case that really
-     * happens — an LDAP-backed group provider, which is read-only — looks from the admin console
-     * exactly like the feature not working.</p>
-     */
+    /** Why roster sharing cannot run, or null when it can; shown on the settings page. */
     public static String unavailableReason() {
         try {
-            GroupManager groups = GroupManager.getInstance();
-            if (!groups.isReadOnly()) return null;
-            return "Groups on this server are read-only (" + providerName() + "), so the group "
-                + "cannot be created. See the plugin's readme for the one setting that fixes it.";
-        } catch (Exception e) {
-            return "The group provider could not be reached: " + e.getMessage();
+            if (!GroupManager.getInstance().isReadOnly()) return null;
+        } catch (RuntimeException e) {
+            Log.warn("could not ask the group provider whether it is writable", e);
+            return "The group provider could not be reached; the Openfire log has the details.";
         }
+        return "Groups on this server are read-only (" + providerName() + "), so the group "
+            + "cannot be created. See the plugin's readme for the one setting that fixes it.";
     }
 
-    /**
-     * The full fix, for the log.
-     *
-     * <p>Kept apart from {@link #unavailableReason()} because the two audiences want different
-     * things: the settings page wants a sentence saying why the group is missing, and the log is
-     * where an admin goes for the three property names to paste.</p>
-     */
+    /** The properties that make a read-only (LDAP) group provider writable, for the log. */
     private static String howToFix() {
         String provider = providerName();
         return "Set provider.group.className to "
@@ -156,23 +105,13 @@ public class MeshRosterGroup {
     }
 
     private static String providerName() {
-        try {
-            GroupProvider provider = GroupManager.getInstance().getProvider();
-            return provider == null ? "unknown" : provider.getClass().getName();
-        } catch (Exception e) {
-            return "unknown";
-        }
+        GroupProvider provider = GroupManager.getInstance().getProvider();
+        return provider == null ? "unknown" : provider.getClass().getName();
     }
 
-    // ── membership ──────────────────────────────────────────────────────────────
-
     /**
-     * Adds a contact to the group, which is what makes it appear in rosters.
-     *
-     * <p>The member is the <em>bare</em> JID, {@code <callsign>@mesh.<domain>}, where the room
-     * occupant uses the full one. Two operators sharing a callsign therefore collapse into a single
-     * roster contact with two resources — which is faithful rather than lossy, because GeoChat
-     * addresses by callsign, so a message to that contact reaches both of them either way.</p>
+     * Adds a contact to the group, which makes it appear in rosters. Members are bare JIDs, so
+     * operators who share a callsign share one roster contact.
      */
     public void add(JID contactJid) {
         if (!enabled || contactJid == null) return;
@@ -184,7 +123,8 @@ public class MeshRosterGroup {
             if (group.getMembers().contains(bare)) return;
             group.getMembers().add(bare);
             Log.debug("{} is now visible in rosters", bare);
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
+            // A read-only or failing group provider refuses writes unchecked.
             Log.warn("could not add {} to the '{}' roster group", bare, groupName, e);
         }
     }
@@ -200,17 +140,12 @@ public class MeshRosterGroup {
             if (group.getMembers().remove(bare)) {
                 Log.debug("{} is no longer visible in rosters", bare);
             }
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             Log.warn("could not remove {} from the '{}' roster group", bare, groupName, e);
         }
     }
 
-    /**
-     * Makes the group hold exactly these contacts and no others.
-     *
-     * <p>Removals happen before additions so that a contact that has changed callsign — a genuine
-     * change of JID — cannot be briefly present under both names.</p>
-     */
+    /** Makes the group hold exactly these contacts; removals first, so a renamed contact never shows twice. */
     public synchronized void retainOnly(Collection<JID> keep) {
         Group group = group(false);
         if (group == null) return;
@@ -237,12 +172,10 @@ public class MeshRosterGroup {
                 Log.info("withdrew {} stale mesh contact(s) from the '{}' roster group",
                     stale.size(), groupName);
             }
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             Log.warn("could not reconcile the '{}' roster group", groupName, e);
         }
     }
-
-    // ── the group itself ────────────────────────────────────────────────────────
 
     /** The group, creating it on first use. Null when it does not exist and cannot be created. */
     private Group group(boolean create) {
@@ -254,7 +187,7 @@ public class MeshRosterGroup {
             return groups.getGroup(name);
         } catch (GroupNotFoundException notYet) {
             if (!create) return null;
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             Log.warn("could not read the '{}' roster group", name, e);
             return null;
         }
@@ -279,21 +212,14 @@ public class MeshRosterGroup {
             } catch (GroupNotFoundException gone) {
                 return null;
             }
-        } catch (Exception e) {
+        } catch (GroupNameInvalidException | RuntimeException e) {
             Log.error("could not create the '{}' group, so mesh contacts will not appear in "
                 + "rosters", name, e);
             return null;
         }
     }
 
-    /**
-     * Shares the group with everybody, or with the users of the named groups.
-     *
-     * <p>The named groups are where an LDAP group belongs: it says <em>who sees</em> the mesh
-     * contacts. Sharing with nobody is not offered — a group holding mesh contacts that no one can
-     * see is indistinguishable from the feature being switched off, and there is already a switch
-     * for that.</p>
-     */
+    /** Shares the group with everybody, or with the users of the named (for example LDAP) groups. */
     private void applyVisibility(Group group, String visibleTo) {
         List<String> audience = parseAudience(visibleTo);
         String signature = audience.isEmpty() ? "*" : String.join(",", audience);
@@ -308,7 +234,7 @@ public class MeshRosterGroup {
                 Log.info("the '{}' group is visible to the users of {}", groupName, audience);
             }
             appliedVisibility = signature;
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             Log.warn("could not set the visibility of the '{}' roster group", groupName, e);
         }
     }
@@ -320,9 +246,7 @@ public class MeshRosterGroup {
 
         for (String name : visibleTo.split(",")) {
             String trimmed = name.strip();
-            // "*" is how the sister federation plugin spells "everyone" in its own visibility
-            // lists, so it is accepted here rather than becoming a group named "*" that matches
-            // nothing and shares the contacts with no one.
+            // "*" is how the sister federation plugin spells "everyone", so it is not taken as a group name.
             if (trimmed.isEmpty() || trimmed.equals("*")) continue;
             if (!containsIgnoreCase(names, trimmed)) names.add(trimmed);
         }

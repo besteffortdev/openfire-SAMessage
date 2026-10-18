@@ -1,5 +1,7 @@
 package com.igniterealtime.openfire.plugin.samessage.cot;
 
+import com.igniterealtime.openfire.plugin.samessage.LogSafe;
+import org.dom4j.DocumentHelper;
 import org.dom4j.Element;
 
 import java.util.ArrayList;
@@ -7,23 +9,9 @@ import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * A GeoChat message — the ATAK feature this plugin bridges — projected out of the generic
- * {@link CotEvent} envelope it travels in.
- *
- * <p>GeoChat rides a normal CoT event of type {@code b-t-f} whose {@code <detail>} carries four
- * cooperating elements:</p>
- * <ul>
- *   <li>{@code __chat} — which conversation this belongs to ({@code chatroom}) and who sent it
- *       ({@code senderCallsign}), plus a {@code messageId} used for receipt correlation.</li>
- *   <li>{@code chatgrp} — the participant UIDs. For a broadcast, {@code uid1} is literally the
- *       string {@code "All Chat Rooms"}; for a team or a direct chat it is a real contact UID.</li>
- *   <li>{@code remarks} — the message text, plus a {@code source} identifying the sending app.</li>
- *   <li>{@code marti/dest} — explicit recipient callsigns, present on directed and team chat.</li>
- * </ul>
- *
- * <p>None of these are modelled by the TAK protobuf schema, so they arrive as XML either way (see
- * {@link TakProtobuf}); this class works off the {@code <detail>} tree and is therefore identical
- * for both wire formats.</p>
+ * A GeoChat message, projected out of the {@code b-t-f} CoT event that carries it. The message lives
+ * in four {@code <detail>} children: {@code __chat} (conversation and sender), {@code chatgrp}
+ * (participant UIDs), {@code remarks} (the text) and {@code marti/dest} (named recipients).
  */
 public class GeoChatMessage {
 
@@ -74,12 +62,9 @@ public class GeoChatMessage {
         return ALL_CHAT_ROOMS.equals(chatroom);
     }
 
-    // ── parse ───────────────────────────────────────────────────────────────────
-
     /**
-     * Projects a chat event into this shape, or returns null if it is not a GeoChat message or is
-     * missing the parts that make it one. A null answer is routine — the multicast group carries
-     * position reports and receipts too — so callers drop and move on.
+     * Projects a chat event into a message, or returns null if it is not a GeoChat message or has no
+     * text. A null answer is routine: the chat group carries receipts too.
      */
     public static GeoChatMessage parse(CotEvent event) {
         if (event == null || !event.isChat()) return null;
@@ -97,56 +82,51 @@ public class GeoChatMessage {
         m.senderCallsign = chat.attributeValue("senderCallsign");
         if (chat.attributeValue("parent") != null) m.parent = chat.attributeValue("parent");
 
-        Element chatgrp = chat.element("chatgrp");
-        if (chatgrp != null) {
-            // uid0 is the originator by convention; the rest are the other participants. The
-            // attributes are numbered rather than repeated, so walk until one is missing.
-            m.senderUid = chatgrp.attributeValue("uid0");
-            for (int i = 1; ; i++) {
-                String uid = chatgrp.attributeValue("uid" + i);
-                if (uid == null) break;
-                if (!uid.isEmpty() && !ALL_CHAT_ROOMS.equals(uid)) m.memberUids.add(uid);
-            }
-        }
-
+        m.readParticipants(chat.element("chatgrp"));
         if (remarks != null) {
             m.text = remarks.getText();
             m.source = remarks.attributeValue("source");
             long remarkTime = CotXml.parseTime(remarks.attributeValue("time"));
             if (remarkTime > 0) m.time = remarkTime;
         }
-
-        Element marti = event.detailChild("marti");
-        if (marti != null) {
-            for (Element dest : marti.elements("dest")) {
-                String callsign = dest.attributeValue("callsign");
-                if (callsign != null && !callsign.isEmpty()) m.destinations.add(callsign);
-            }
-        }
-
-        // Fall back to the link element, then to the composite event uid, when chatgrp had no
-        // uid0 — some senders populate only one of the three.
-        if (m.senderUid == null || m.senderUid.isEmpty()) {
-            Element link = event.detailChild("link");
-            if (link != null) m.senderUid = link.attributeValue("uid");
-        }
-        if (m.senderUid == null || m.senderUid.isEmpty()) {
-            m.senderUid = senderUidFromEventUid(event.uid);
-        }
+        m.readRecipients(event.detailChild("marti"));
+        if (m.senderUid == null || m.senderUid.isEmpty()) m.senderUid = fallbackSenderUid(event);
 
         // A chat with no text is a control artefact, not something to relay into a room.
         if (m.text == null || m.text.isBlank()) return null;
         return m;
     }
 
+    /** Reads {@code chatgrp}: uid0 is the sender; uid1, uid2, ... are numbered until one is missing. */
+    private void readParticipants(Element chatgrp) {
+        if (chatgrp == null) return;
+        senderUid = chatgrp.attributeValue("uid0");
+        for (int i = 1; ; i++) {
+            String uid = chatgrp.attributeValue("uid" + i);
+            if (uid == null) break;
+            if (!uid.isEmpty() && !ALL_CHAT_ROOMS.equals(uid)) memberUids.add(uid);
+        }
+    }
+
+    /** Reads the callsigns {@code marti/dest} addresses the message to. */
+    private void readRecipients(Element marti) {
+        if (marti == null) return;
+        for (Element dest : marti.elements("dest")) {
+            String callsign = dest.attributeValue("callsign");
+            if (callsign != null && !callsign.isEmpty()) destinations.add(callsign);
+        }
+    }
+
+    /** The sender UID when {@code chatgrp} names none: from {@code <link>}, else from the event uid. */
+    private static String fallbackSenderUid(CotEvent event) {
+        Element link = event.detailChild("link");
+        String uid = link == null ? null : link.attributeValue("uid");
+        return uid == null || uid.isEmpty() ? senderUidFromEventUid(event.uid) : uid;
+    }
+
     /**
-     * Recovers the sender UID from the composite event uid
-     * {@code GeoChat.<senderUid>.<chatroom>.<messageId>}.
-     *
-     * <p>Splitting is done from the ends, not by naive tokenising: ATAK contact UIDs legitimately
-     * contain dots (a WinTAK machine SID like {@code S-1-5-21-…} does not, but an iTAK UUID
-     * segment or a chatroom name such as {@code "All Chat Rooms"} can), so the sender UID is
-     * whatever lies between the first and the second-to-last separator.</p>
+     * The sender UID from the composite event uid {@code GeoChat.<senderUid>.<chatroom>.<messageId>}.
+     * Split from the ends, because UIDs and chatroom names may contain dots.
      */
     public static String senderUidFromEventUid(String eventUid) {
         if (eventUid == null || !eventUid.startsWith("GeoChat.")) return null;
@@ -159,13 +139,10 @@ public class GeoChatMessage {
         return uid.isEmpty() ? null : uid;
     }
 
-    // ── build ───────────────────────────────────────────────────────────────────
-
     /**
      * Renders this message as a CoT event ready to encode and transmit.
      *
-     * @param flowTag name of a {@code _flow-tags_} attribute stamped on the event so the plugin
-     *                recognises its own traffic echoed back off the segment; null to omit
+     * @param flowTag name of the {@code _flow-tags_} attribute that marks our own traffic; null to omit
      */
     public CotEvent toCotEvent(String flowTag) {
         if (messageId == null || messageId.isEmpty()) messageId = newMessageId();
@@ -179,15 +156,19 @@ public class GeoChatMessage {
         e.sendTime = time;
         e.startTime = time;
         e.staleTime = time + DEFAULT_STALE_MILLIS;
-        // A chat message carries no position of its own. ATAK writes a zero point with the
-        // unknown-value sentinels rather than omitting <point>, which is a required CoT element.
+        // <point> is required, so a chat carries a zero point with the unknown-value sentinels, as ATAK does.
         e.lat = 0d;
         e.lon = 0d;
         e.hae = CotEvent.UNKNOWN;
         e.ce = CotEvent.UNKNOWN;
         e.le = CotEvent.UNKNOWN;
+        e.detail = detail(flowTag);
+        return e;
+    }
 
-        Element detail = org.dom4j.DocumentHelper.createElement("detail");
+    /** The {@code <detail>} that carries the message, its participants, its text and its recipients. */
+    private Element detail(String flowTag) {
+        Element detail = DocumentHelper.createElement("detail");
 
         Element chat = detail.addElement("__chat");
         chat.addAttribute("parent", parent);
@@ -230,22 +211,17 @@ public class GeoChatMessage {
         if (flowTag != null && !flowTag.isEmpty()) {
             detail.addElement("_flow-tags_").addAttribute(flowTag, CotXml.formatTime(time));
         }
-
-        e.detail = detail;
-        return e;
+        return detail;
     }
 
-    /**
-     * An 8-hex-digit message id, matching the width ATAK's own clients emit. Wide enough that a
-     * collision inside the receipt-correlation window is not a practical concern, and 28 bytes
-     * cheaper per message than a full UUID — which is worth having on a radio link.
-     */
+    /** An 8-hex-digit message id, the width ATAK's own clients emit and cheaper than a UUID on air. */
     public static String newMessageId() {
         return String.format("%08X", ThreadLocalRandom.current().nextInt());
     }
 
+    /** A log-safe rendering that leaves out the message text. */
     @Override
     public String toString() {
-        return "GeoChatMessage[" + senderCallsign + " -> " + chatroom + ": " + text + "]";
+        return "GeoChatMessage[" + LogSafe.text(senderCallsign) + " -> " + LogSafe.text(chatroom) + "]";
     }
 }

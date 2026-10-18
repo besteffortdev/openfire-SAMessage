@@ -3,16 +3,8 @@ package com.igniterealtime.openfire.plugin.samessage.bridge;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * A token bucket protecting the radio link from the far faster network on the other side.
- *
- * <p>A busy MUC room can produce messages orders of magnitude faster than a MANET radio can carry
- * them. The bridge sheds the excess rather than queueing it, on the reasoning that a chat message
- * delivered minutes late is worse than useless — it is actively misleading in a tactical context —
- * and an unbounded queue would eventually take the server down with it.</p>
- *
- * <p>Refill is continuous rather than per-window so that a burst does not have to wait for a
- * window boundary, and the bucket allows a short burst up to its capacity, which matches how
- * people actually type.</p>
+ * A token bucket that protects the radio link from the far faster network on the other side. The
+ * excess is dropped rather than queued: a chat message delivered minutes late misleads.
  */
 public class RateLimiter {
 
@@ -37,7 +29,8 @@ public class RateLimiter {
     }
 
     /**
-     * Takes one permit if available.
+     * Takes one permit if available. Refill is continuous, so a burst up to the capacity never waits
+     * for a window boundary.
      *
      * @return true if the caller may transmit
      */

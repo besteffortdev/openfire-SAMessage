@@ -1,29 +1,29 @@
 <%--
-    Shared start of every ATAK Bridge admin page, included statically right after the page's own
-    directives, so everything declared here becomes the including page's own variables:
-
-      manager         the running bridge, or null while the plugin is not loaded
-      csrf            the token to render into the page's forms
-      errorMessage    shown by samessage-messages.jspf; may carry markup, so escape untrusted text
-                      where the message is built
-      successMessage  shown by samessage-messages.jspf; plain text, escaped when it is shown
+    Shared start of every ATAK Bridge admin page, included right after the page's own directives.
+    Declares manager (null when the bridge is not running), csrf, and the two banners that
+    samessage-messages.jspf shows: errorMessage, which may carry markup, so untrusted text in it is
+    escaped where it is built, and successMessage, which is escaped when shown.
 --%>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageManager" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessagePlugin" %>
 <%@ page import="org.jivesoftware.util.ParamUtils" %>
 <%@ page import="org.jivesoftware.util.StringUtils" %>
+<%@ page import="org.slf4j.LoggerFactory" %>
 <jsp:useBean id="webManager" class="org.jivesoftware.util.WebManager"/>
 <% webManager.init(request, response, session, application, out); %>
+<%!
+    /** Logs a failed admin action in full and returns the fixed message the page shows instead. */
+    static String failure(String action, RuntimeException e) {
+        LoggerFactory.getLogger(SAMessagePlugin.class).warn("Admin console: could not {}", action, e);
+        return "Could not " + action + "; the Openfire log has the details.";
+    }
+%>
 <%
     SAMessagePlugin plugin = SAMessagePlugin.getInstance();
     SAMessageManager manager = plugin == null ? null : plugin.getManager();
 
-    // Do NOT re-validate the CSRF token here. PluginServlet has already compared the submitted
-    // parameter against the copy in the HTTP session and redirected away if it did not match; it
-    // then calls setCSRF(), which mints a BRAND NEW token and puts that in this request attribute
-    // for the form below. So this value is never the one the browser just submitted, and comparing
-    // the two rejected every single save with a bogus "session has expired". The token is
-    // write-only to these pages: render it into the form, never test it.
+    // PluginServlet has already checked the submitted token and minted a new one for this response,
+    // so it is rendered into the forms and never compared here.
     String csrf = (String) request.getAttribute("csrf");
 
     String errorMessage = null;

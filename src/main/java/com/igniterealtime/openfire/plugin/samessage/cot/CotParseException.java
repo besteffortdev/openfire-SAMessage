@@ -1,9 +1,8 @@
 package com.igniterealtime.openfire.plugin.samessage.cot;
 
 /**
- * Thrown when a datagram cannot be decoded as CoT. Every receive path treats this as "drop the
- * packet and count it" rather than an error worth propagating: the plugin listens on a shared
- * multicast group where unrelated or truncated traffic is normal, not exceptional.
+ * Thrown when a datagram cannot be decoded as CoT. Receive paths drop and count the packet: on a
+ * shared multicast group, unrelated or truncated traffic is normal.
  */
 public class CotParseException extends Exception {
 

@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Mesh → XMPP: turns a GeoChat message off the radio into a groupchat message in every MUC room
- * bound to that ATAK conversation.
+ * bound to that ATAK conversation, or into a one-to-one message when it names one of our users.
  */
 public class GeoChatIngress {
 
@@ -49,55 +49,51 @@ public class GeoChatIngress {
     /**
      * Handles one event received on the chat multicast group.
      *
-     * @return true if it was relayed into at least one room
+     * @return true if it was delivered: into at least one room, or to a user as a private message
      */
     public boolean handle(CotEvent event) {
-        if (event == null) return false;
-
-        // Receipts share the chat channel with real messages. They are correlation artefacts for
-        // ATAK's own UI, meaningless to an XMPP client, and relaying them would fill rooms with
-        // noise — so they are recognised and dropped rather than falling through as "not chat".
-        if (event.isChatReceipt()) return false;
+        // Receipts share the chat channel but mean nothing to an XMPP client.
+        if (event == null || event.isChatReceipt()) return false;
 
         GeoChatMessage message = GeoChatMessage.parse(event);
-        if (message == null) return false;
+        if (message == null || isEcho(event)) return false;
 
-        if (loopGuard.isOwnTraffic(event)) {
-            droppedOwn.incrementAndGet();
-            Log.trace("dropping our own message echoed back: {}", LogSafe.text(event.uid));
-            return false;
-        }
-        if (loopGuard.isDuplicate(event.uid)) {
-            droppedDuplicate.incrementAndGet();
-            Log.trace("dropping duplicate/retransmit: {}", LogSafe.text(event.uid));
-            return false;
-        }
-
-        // Hearing from someone is proof they are on the air, even if their position beacon has
-        // not arrived yet — on a lossy link chat may be the first thing we get from a contact.
+        // Chat proves the sender is on the air, and on a lossy link it may arrive before any beacon.
         MeshContact contact = contacts.touch(message.senderUid, message.senderCallsign);
         if (contact == null && contacts.isAtCapacity()) {
-            // Refused as a new contact, so refused as a speaker too. Relaying it would join the
-            // sender to the room anyway, as an occupant with no contact behind it — one that no
-            // expiry ever removes, which is exactly the unbounded growth the cap exists to stop.
+            // Relaying would join the sender to the room anyway, as an occupant no expiry removes.
             Log.debug("dropping a message from {}: the mesh contact limit is reached",
                 LogSafe.text(message.senderCallsign));
             return false;
         }
 
-        // A message naming one of our users is a private conversation, and is answered here rather
-        // than falling through. Deliberately ahead of the room lookup: an operator's reply carries
-        // our callsign as its chatroom, which on an unlucky day is also the name of a bound room —
-        // and putting a private message into a room shows it to everyone in it.
+        // Before the room lookup: a reply's chatroom is our callsign, which may also name a bound room.
         DirectMessageBridge dm = direct;
         if (dm != null && dm.isAddressedToUs(message)) {
-            if (dm.deliver(message, contact)) {
-                delivered.incrementAndGet();
-                return true;
-            }
-            return false;
+            boolean sent = dm.deliver(message, contact);
+            if (sent) delivered.incrementAndGet();
+            return sent;
         }
+        return relayToRooms(message, contact);
+    }
 
+    /** Whether the event is our own transmission echoed back or a message already relayed; counted either way. */
+    private boolean isEcho(CotEvent event) {
+        if (loopGuard.isOwnTraffic(event)) {
+            droppedOwn.incrementAndGet();
+            Log.trace("dropping our own message echoed back: {}", LogSafe.text(event.uid));
+            return true;
+        }
+        if (loopGuard.isDuplicate(event.uid)) {
+            droppedDuplicate.incrementAndGet();
+            Log.trace("dropping duplicate/retransmit: {}", LogSafe.text(event.uid));
+            return true;
+        }
+        return false;
+    }
+
+    /** Injects the message into every active room bound to its conversation; true if any room took it. */
+    private boolean relayToRooms(GeoChatMessage message, MeshContact contact) {
         List<RoomBinding> targets = bindings.forChatroom(message.chatroom);
         if (targets.isEmpty()) {
             droppedUnbound.incrementAndGet();
@@ -107,9 +103,9 @@ public class GeoChatIngress {
         }
 
         boolean any = false;
+        String nickname = nicknameFor(message, contact);
         for (RoomBinding binding : targets) {
             if (!binding.ingressActive()) continue;
-            String nickname = nicknameFor(message, contact);
             if (injector.injectMessage(binding.roomJid, nickname, message.senderUid, message.text)) {
                 delivered.incrementAndGet();
                 any = true;
@@ -122,11 +118,7 @@ public class GeoChatIngress {
         return any;
     }
 
-    /**
-     * The MUC nickname a mesh operator appears under. Prefers the callsign carried on the message
-     * itself, falls back to what the contact registry knows, and finally to the raw UID — a
-     * message from an unnamed contact should still be readable rather than silently dropped.
-     */
+    /** The MUC nickname a mesh operator appears under: the message's callsign, the contact's, or the UID. */
     private static String nicknameFor(GeoChatMessage message, MeshContact contact) {
         if (message.senderCallsign != null && !message.senderCallsign.isBlank()) {
             return message.senderCallsign;

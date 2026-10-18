@@ -18,7 +18,7 @@
         one place. Bump it in pom.xml, not here.
     -->
     <version>${project.version}</version>
-    <date>09/06/2026</date>
+    <date>10/18/2026</date>
     <!--
         The Plugins page turns this into the link on the plugin's row. It points at the public
         GitHub mirror rather than the GitLab origin: the mirror is the copy an administrator

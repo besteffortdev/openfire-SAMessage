@@ -16,15 +16,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * How a {@code <samessage>} block in {@code openfire.xml} is read.
- *
- * <p>Only the parts that turn file text into values are exercised — applying them needs a live
- * {@code XMPPServer} for {@code JiveGlobals} and {@code SystemProperty}. Those are the parts worth
- * testing anyway: everything here fails <em>quietly</em> when it fails. A misread boolean leaves
- * the bridge switched off, a room JID that keeps its capitals produces a binding that matches no
- * room, and a rule stored in a shape the parser splits differently comes back as a different rule.
- * None of that raises anything; the plugin starts, logs nothing unusual, and does the wrong
- * thing.</p>
+ * How a {@code <samessage>} block in {@code openfire.xml} is turned into values. Applying them needs
+ * a live {@code XMPPServer}; the parsing is what fails quietly, so that is what is covered.
  */
 class SAMessageFileConfigTest {
 

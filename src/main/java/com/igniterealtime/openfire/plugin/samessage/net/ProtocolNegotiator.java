@@ -9,21 +9,13 @@ import com.igniterealtime.openfire.plugin.samessage.cot.TakMessage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Works out which TAK protocol version to transmit at, and announces our own capability.
- *
- * <p>On a mesh there is no server to negotiate with, so the protocol is consensual: everyone
- * broadcasts a {@link TakControl} at least once a minute saying what they can decode, and a sender
- * transmits at the highest version <em>every</em> peer it knows about supports. One old
- * XML-only client on the segment therefore drags the whole group down to XML — which is the
- * intended behaviour, and the reason this class exists rather than the bridge simply always
- * sending protobuf.</p>
- *
- * <p>Peers are forgotten after {@link #PEER_TIMEOUT_MULTIPLIER} missed announcements so that a
- * client which has left for good does not pin the segment to XML forever.</p>
+ * Chooses the TAK protocol version to transmit at: the highest one every peer heard recently can
+ * decode, so one XML-only client moves the whole segment to XML. Also builds our own announcement.
  */
 public class ProtocolNegotiator {
 
@@ -33,19 +25,10 @@ public class ProtocolNegotiator {
     public static final int OUR_MIN_VERSION = 1;
     public static final int OUR_MAX_VERSION = 1;
 
-    /**
-     * A peer is dropped after this many announcement intervals of silence. Three tolerates two
-     * lost beacons — ordinary on a radio link — without holding a departed client against us
-     * indefinitely.
-     */
+    /** A peer is forgotten after this many silent announcement intervals; tolerates two lost beacons. */
     private static final int PEER_TIMEOUT_MULTIPLIER = 3;
 
-    /**
-     * Most peers tracked at once. Every SA beacon with a fresh UID is a "peer", so without a bound
-     * a flood of random UIDs grew this map for as long as the timeout window — minutes at line rate.
-     * A new peer is ignored when full; at worst that keeps the bridge at protobuf for a real
-     * XML-only newcomer until the flood's entries time out.
-     */
+    /** Most peers tracked at once, since every new UID counts as one; a new peer is ignored when full. */
     static final int MAX_PEERS = 1000;
 
     private record Peer(TakControl control, long lastSeen) {
@@ -63,10 +46,7 @@ public class ProtocolNegotiator {
         this.ourUid = ourUid;
     }
 
-    /**
-     * Applies the {@code protocolVersion} setting: "auto", "0" or "1". Anything unrecognised falls
-     * back to auto rather than refusing to run.
-     */
+    /** Applies the {@code protocolVersion} setting: "auto", "0" or "1"; anything else means auto. */
     public void setProtocolVersion(String setting) {
         if (setting == null || setting.isBlank() || "auto".equalsIgnoreCase(setting.trim())) {
             forcedVersion = -1;
@@ -75,7 +55,7 @@ public class ProtocolNegotiator {
         try {
             int v = Integer.parseInt(setting.trim());
             forcedVersion = (v == TakFrame.VERSION_XML || v == TakFrame.VERSION_PROTOBUF) ? v : -1;
-        } catch (NumberFormatException e) {
+        } catch (NumberFormatException notANumber) {
             forcedVersion = -1;
         }
         if (forcedVersion < 0) Log.warn("unrecognised protocolVersion '{}'; negotiating automatically", setting);
@@ -86,9 +66,8 @@ public class ProtocolNegotiator {
     }
 
     /**
-     * Records what a received frame tells us about its sender. Every datagram is evidence, not
-     * just explicit announcements: a peer that sent decodable protobuf can evidently produce it,
-     * and the spec expects announcements to be piggybacked on ordinary traffic anyway.
+     * Records what a received frame says about its sender. Every frame counts, not just announcements:
+     * a sender's framing shows what it can produce.
      */
     public void observe(TakFrame.Decoded frame) {
         if (frame == null || frame.message() == null) return;
@@ -108,23 +87,20 @@ public class ProtocolNegotiator {
             return;
         }
 
-        // No announcement attached. Refresh the peer's timestamp if we already know it; otherwise
-        // infer a capability from the framing it used. A version-0 sender might still understand
-        // protobuf and simply not have said so — but assuming it does not is the safe direction,
-        // since guessing too high loses messages while guessing too low only wastes bytes.
-        Peer existing = peers.get(uid);
-        TakControl capability = existing != null ? existing.control()
-            : frame.version() == TakFrame.VERSION_XML ? XmlOnly.forUid(uid)
-            : new TakControl(1, 1, uid);
-        peers.put(uid, new Peer(capability, System.currentTimeMillis()));
+        peers.put(uid, new Peer(capabilityOf(peers.get(uid), frame, uid), System.currentTimeMillis()));
     }
 
     /**
-     * Stand-in capability for a peer that has only ever sent XML and never announced itself.
-     * {@link TakControl} cannot express "version 0 only" — the protocol defines a zero in either
-     * version field as meaning 1 — so the two accessors are overridden rather than faked with
-     * {@code new TakControl(0, 0, uid)}, which would read back as protobuf support.
+     * What a peer that sent no announcement can decode: what it announced before, or else what its
+     * framing shows. Guessing low wastes bytes, guessing high loses messages, so XML means XML-only.
      */
+    private static TakControl capabilityOf(Peer known, TakFrame.Decoded frame, String uid) {
+        if (known != null) return known.control();
+        if (frame.version() == TakFrame.VERSION_XML) return XmlOnly.forUid(uid);
+        return new TakControl(1, 1, uid);
+    }
+
+    /** The capability of a peer that has only sent XML; a plain TakControl reads a zero version as 1. */
     private static final class XmlOnly extends TakControl {
         static XmlOnly forUid(String uid) {
             XmlOnly c = new XmlOnly();
@@ -144,9 +120,8 @@ public class ProtocolNegotiator {
     }
 
     /**
-     * The version to transmit at right now: the highest every live peer can decode, capped at what
-     * we can produce. With no peers heard from yet, protobuf — the segment is presumably modern,
-     * and a first message in the wrong format is cheap to correct once announcements arrive.
+     * The version to transmit at now: the highest every live peer can decode, capped at ours. With no
+     * peers heard yet, protobuf.
      */
     public int negotiatedVersion() {
         if (forcedVersion >= 0) return forcedVersion;
@@ -165,10 +140,10 @@ public class ProtocolNegotiator {
         return TakMessage.of(new TakControl(OUR_MIN_VERSION, OUR_MAX_VERSION, ourUid));
     }
 
-    /** Live peers and the versions they claim, for the admin console. */
+    /** Live peers and the version ranges they claim. */
     public Map<String, String> peerVersions() {
         expire();
-        Map<String, String> out = new java.util.LinkedHashMap<>();
+        Map<String, String> out = new LinkedHashMap<>();
         for (Map.Entry<String, Peer> e : peers.entrySet()) {
             TakControl c = e.getValue().control();
             out.put(e.getKey(), c.minVersion() + ".." + c.maxVersion());
@@ -181,11 +156,7 @@ public class ProtocolNegotiator {
         return peers.size();
     }
 
-    /**
-     * Whether a frame from this UID may be recorded: always for a known peer, and for a new one
-     * only below {@link #MAX_PEERS}. Expiry runs only once the map looks full, so the ordinary
-     * per-datagram path stays a single lookup.
-     */
+    /** Whether a frame from this UID may be recorded: always for a known peer, for a new one only below the cap. */
     private boolean hasRoomFor(String uid) {
         if (peers.containsKey(uid) || peers.size() < MAX_PEERS) return true;
         expire();
@@ -199,12 +170,8 @@ public class ProtocolNegotiator {
     }
 
     /**
-     * The stable contact UID behind a frame.
-     *
-     * <p>The GeoChat case is the one that matters: a chat event's {@code uid} is the composite
-     * {@code GeoChat.<sender>.<room>.<messageId>}, which is unique per message. Using it directly
-     * would register a brand-new "peer" for every chat message ever received — an unbounded map,
-     * and a negotiated version computed from thousands of phantom peers.</p>
+     * The stable contact UID behind a frame. A chat event's own uid is unique per message, so the
+     * sender's UID is taken out of it; otherwise every message would count as a new peer.
      */
     private static String uidOf(TakControl control, CotEvent event) {
         if (control != null && control.contactUid != null && !control.contactUid.isEmpty()) {

@@ -1,10 +1,6 @@
 <%--
-    Per-room ATAK bridge settings.
-
-    Registered as a sub-page of muc-room-summary, so it appears in the room settings sidebar next
-    to Room Settings / Occupants / User Permissions. The roomJID it operates on is carried across
-    those sidebar links by the extraParams meta tag below — that is the mechanism Openfire uses to
-    keep every room sub-page pointed at the same room.
+    Per-room ATAK bridge settings, shown in the room's own settings sidebar. The extraParams meta
+    tag below is how Openfire keeps every room sub-page pointed at the same room.
 --%>
 <%@ page contentType="text/html;charset=UTF-8" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.RoomBinding" %>
@@ -26,7 +22,7 @@
         try {
             roomJID = new JID(roomJidParam);
             roomJid = roomJID.toBareJID();
-        } catch (Exception e) {
+        } catch (IllegalArgumentException notAJid) {
             errorMessage = "Not a valid room address: " + StringUtils.escapeHTMLTags(roomJidParam);
         }
     } else {
@@ -36,9 +32,13 @@
     RoomBinding binding = null;
     if (manager != null && roomJid != null) {
         if (unbind) {
-            manager.getPresenceBridge().withdrawAllFrom(roomJid);
-            manager.getBindings().remove(roomJid);
-            successMessage = "This room is no longer bridged to ATAK.";
+            try {
+                manager.getPresenceBridge().withdrawAllFrom(roomJid);
+                manager.getBindings().remove(roomJid);
+                successMessage = "This room is no longer bridged to ATAK.";
+            } catch (RuntimeException e) {
+                errorMessage = failure("remove the bridge for this room", e);
+            }
         } else if (save) {
             RoomBinding edited = new RoomBinding(roomJid);
             edited.enabled = ParamUtils.getBooleanParameter(request, "enabled");
@@ -48,19 +48,21 @@
             try {
                 edited.direction = RoomBinding.Direction.valueOf(
                     ParamUtils.getStringParameter(request, "direction", RoomBinding.Direction.BOTH.name()));
-            } catch (IllegalArgumentException e) {
+            } catch (IllegalArgumentException unknown) {
                 edited.direction = RoomBinding.Direction.BOTH;
             }
 
             if (edited.chatroom.isEmpty()) {
                 errorMessage = "Choose an ATAK conversation for this room to follow.";
             } else {
-                manager.getBindings().save(edited);
-                // Reconciles both ways against the saved binding, so a changed conversation or a
-                // switch to hidden occupants removes the contacts that no longer belong as well as
-                // adding the ones that now do. No need to compare against the previous binding.
-                manager.getPresenceBridge().syncRoom(roomJid);
-                successMessage = "Settings saved.";
+                try {
+                    manager.getBindings().save(edited);
+                    // Reconciles both ways, so contacts that no longer belong leave as others join.
+                    manager.getPresenceBridge().syncRoom(roomJid);
+                    successMessage = "Settings saved.";
+                } catch (RuntimeException e) {
+                    errorMessage = failure("save the bridge settings for this room", e);
+                }
             }
         }
         binding = manager.getBindings().forRoom(roomJid);
@@ -73,8 +75,7 @@
     String extraParams = roomJid == null ? ""
         : "roomJID=" + URLEncoder.encode(roomJid, StandardCharsets.UTF_8);
 
-    // Offer the teams actually seen on the mesh, so an admin picks a real one rather than
-    // guessing at capitalisation.
+    // Offer the teams actually seen on the mesh, so an admin need not guess at capitalisation.
     TreeSet<String> knownTeams = new TreeSet<>();
     if (manager != null) {
         for (MeshContact contact : manager.getContacts().all()) {
@@ -93,7 +94,7 @@
 <%@ include file="samessage-messages.jspf" %>
 
 <% if (manager == null) { %>
-<p>The SA Message plugin is not running.</p>
+<p>The ATAK bridge is not running; the Openfire log says why.</p>
 <% } else if (roomJid == null) { %>
 <p>Open this page from a room in the <a href="muc-room-summary.jsp">room summary</a>.</p>
 <% } else { %>

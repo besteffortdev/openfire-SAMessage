@@ -4,14 +4,13 @@ import com.igniterealtime.openfire.plugin.samessage.cot.TakFrame;
 
 import java.net.InetAddress;
 
-/** Receives every successfully decoded datagram from {@link MulticastTransport}. */
+/** Receives every successfully decoded frame from the multicast and unicast listeners. */
 public interface CotListener {
 
     /**
-     * @param channel which multicast group it arrived on — SA and chat are separate groups, and
-     *                the distinction matters: contact tracking feeds off SA, chat off the other
+     * @param channel the group it arrived on: contact tracking reads SA, the chat path reads CHAT
      * @param frame   the decoded event and/or version announcement
-     * @param source  sending host, for diagnostics and for spotting our own loopback
+     * @param source  the sending host
      */
     void onCot(MulticastTransport.Channel channel, TakFrame.Decoded frame, InetAddress source);
 }

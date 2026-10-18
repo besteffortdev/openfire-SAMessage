@@ -10,12 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Expiry must survive a sender whose clock is wrong, because on a mesh it usually is.
- *
- * <p>These are regression tests for an observed production failure: a WinTAK client 44 minutes
- * behind the Openfire host sent beacons that were already stale on arrival, so the contact was
- * re-created by every 3-second beacon and evicted by every 15-second sweep, flapping the virtual
- * occupant in and out of the MUC room.</p>
+ * Contact expiry, which must survive a sender whose clock is wrong: a WinTAK client 44 minutes
+ * behind the host once made a contact flap in and out of its room on every beacon and sweep.
  */
 class MeshContactExpiryTest {
 

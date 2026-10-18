@@ -92,7 +92,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 
 ```bash
 mvn package             # → target/samessage.jar (the Openfire plugin archive, ~180 KB)
-mvn test                # 172 tests, no server required
+mvn test                # 178 tests, no server required
 mvn -o clean package    # must also pass: offline builds are a supported path
 ```
 
@@ -407,6 +407,7 @@ a glance:
 | **Nothing written to LDAP/AD** | The plugin's own group holds the contacts; LDAP groups are named only as the *audience*. The group provider is left exactly as configured. |
 | **Nothing persisted per user** | Shared-group roster items live in memory, so a contact going off the air leaves nothing behind in anyone's stored roster. |
 | **Admin CSRF** | `<csrfProtectionEnabled>` in the plugin descriptor; `PluginServlet` checks the token before it dispatches to any of the three JSPs. |
+| **Log-safe** | Control characters in mesh-supplied text (callsigns, UIDs, team names) are folded before it reaches `openfire.log`, so a sender cannot forge log lines. Message bodies are never logged. |
 | **Unknown detail preserved, not executed** | Unrecognised CoT detail XML is carried verbatim through a decode/encode round trip; nothing in it is interpreted. |
 
 ---
@@ -514,6 +515,7 @@ src/main/java/.../samessage/
   SAMessagePlugin, SAMessageManager      lifecycle + wiring
   SAMessageProperties                    SystemProperty registry
   LogSafe                                folds mesh-supplied text before it reaches the log
+  Sha256                                 the digest synthetic UIDs and mesh addresses derive from
   SAMessageFileConfig                    the <samessage> block in openfire.xml
   RoomBinding, RoomBindingStore          which room follows which ATAK conversation
   RoomDefaults                           naming rules applied at room creation
@@ -539,9 +541,10 @@ src/main/resources/
   readme.html                            in-console usage documentation
   samessage_i18n.properties              property descriptions (PropertyBundleTest enforces them)
 src/main/webapp/                         three admin console JSPs
-src/test/java/                           172 tests, no server required
+src/test/java/                           178 tests, no server required
 docs/
   java-code-standards.md                 the standard this repo is reviewed against
+  design-notes.md                        why the code is the way it is
 ```
 
 ---
@@ -551,14 +554,19 @@ docs/
 [`docs/java-code-standards.md`](docs/java-code-standards.md) is the standard this code is written and
 reviewed against: the ranked list of common Java defects, then the agreed canon — Oracle, Google,
 *Effective Java*, SEI CERT, OWASP, SonarSource — with every item marked **PASS**, **GAP** or
-**JUSTIFIED** for this repo. It is shared with the sister Openfire-federation plugin.
+**JUSTIFIED** for this repo, then the house rules for comments, readability and error handling,
+each with its source. It is shared with the sister Openfire-federation plugin.
 
 Read it before a review or a cleanup. The PASS list exists to stop deliberate decisions being
-"fixed" back: the 42 broad `catch (Exception)` blocks are classified there and nearly all are
-isolation barriers a server plugin needs, and `MeshContact.displayName()` is raw on purpose because
-addresses are built from it. It also records the one rule the admin JSPs depend on — mesh-supplied
-values go in element text, not attributes, because `escapeHTMLTags` escapes `<` and `>` and nothing
-else.
+"fixed" back. For example:
+- every `catch (RuntimeException)` left in the code is a classified isolation barrier that a server
+  plugin needs;
+- `MeshContact.displayName()` is raw on purpose, because addresses are built from it;
+- the admin JSPs put mesh-supplied values in element text, never attributes, because
+  `escapeHTMLTags` escapes `<` and `>` and nothing else.
+
+[`docs/design-notes.md`](docs/design-notes.md) explains why the code is built the way it is, from
+mesh operators being real room occupants to contact expiry ignoring the sender's clock.
 
 ---
 

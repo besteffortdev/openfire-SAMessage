@@ -13,14 +13,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * The situational-awareness beacon that makes an XMPP user an ATAK contact.
- *
- * <p>Every failure this guards against is silent. ATAK does not report a contact it declined to
- * create or a message it could not file: an event that is not an atom simply never becomes a
- * contact, and a beacon announcing a different UID from the one the user's messages carry creates a
- * contact that looks right and receives nothing. Both look identical from this side — the message
- * is transmitted and correctly addressed — which is exactly why they are asserted here rather than
- * discovered on a radio.</p>
+ * The beacon that makes an XMPP user an ATAK contact. ATAK reports nothing when it ignores one, so
+ * its type, and a UID matching the user's messages, are asserted here rather than found on a radio.
  */
 class MeshContactBeaconTest {
 

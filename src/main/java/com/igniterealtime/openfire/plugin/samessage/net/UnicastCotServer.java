@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.BufferedInputStream;
+import java.io.Closeable;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -18,6 +19,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.util.Enumeration;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -25,66 +27,24 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Accepts CoT delivered directly to this host over TCP, which is how an ATAK client answers a
- * one-to-one message on a mesh.
- *
- * <h2>Why this exists at all</h2>
- * The two directions of a private chat do not use the same transport, and that asymmetry is not
- * obvious until you watch it fail. A message <em>to</em> an operator goes out on the GeoChat
- * multicast group addressed with {@code marti/dest}, and their client displays it. Their reply does
- * not come back the same way: ATAK looks the correspondent up in its contact list, reads the
- * {@code endpoint} their situational-awareness beacon advertised, and opens a TCP connection
- * straight to it. With nothing listening, the kernel answers every SYN with a RST and the operator
- * sees a message that appears to send and is never delivered.
- *
- * <p>So the endpoint {@link com.igniterealtime.openfire.plugin.samessage.bridge.MeshContactBeacon}
- * advertises has to be real, and this is what makes it real.</p>
- *
- * <h2>What it will accept</h2>
- * Both wire formats, told apart by their first byte, because which one a client uses over a direct
- * connection is a property of that client rather than of the negotiated mesh version — a peer that
- * broadcasts protobuf may still open a connection and send XML. {@link TakFrame#readStream} owns
- * that distinction; this class owns the socket.
+ * Accepts CoT sent straight to this host over TCP, which is how an ATAK client answers a one-to-one
+ * message: it connects to the endpoint the contact beacon advertised. Connections are capped in
+ * number, per source and in time, since anything on the segment can reach the port.
  */
 public class UnicastCotServer {
 
     private static final Logger Log = LoggerFactory.getLogger(UnicastCotServer.class);
 
-    /**
-     * ATAK's conventional peer-to-peer CoT port, and the one it will connect to unless an endpoint
-     * says otherwise. Configurable, but changing it only works if the advertised endpoint changes
-     * with it — which is why both come from the same property.
-     */
-    public static final int DEFAULT_PORT = 4242;
-
-    /**
-     * Concurrent connections accepted. A handful of operators replying at once is the real load;
-     * the cap exists because this port is reachable by anything on the segment, and an unbounded
-     * accept loop is a thread-exhaustion bug waiting for a bored peer with a for-loop.
-     */
+    /** Concurrent connections accepted; a few operators replying at once is the real load. */
     private static final int MAX_CONNECTIONS = 32;
 
-    /**
-     * Concurrent connections accepted from any one address. Without it the global cap was a single
-     * shared pool: one host opening 32 connections and trickling a byte into each held every slot,
-     * and every operator's reply was refused. An ATAK client uses one connection at a time, so four
-     * leaves room for a reconnect overlapping a connection the server has not yet reaped.
-     */
+    /** Concurrent connections from one address, so one host cannot hold every slot. */
     static final int MAX_CONNECTIONS_PER_SOURCE = 4;
 
-    /**
-     * How long a connection may sit idle before it is closed. ATAK opens a connection, sends, and
-     * usually leaves it open; without a timeout a client that goes off the air silently holds a
-     * thread until the plugin stops.
-     */
+    /** How long a connection may sit idle between frames before it is closed. */
     private static final int IDLE_TIMEOUT_MILLIS = 120_000;
 
-    /**
-     * How long one frame may take to arrive, from its first byte to its last. The idle timeout alone
-     * could not end a slow drip: it restarts on every byte, so a byte a minute held a connection —
-     * and its thread — forever. A real reply is a kilobyte or so, which even a slow radio link
-     * delivers in a few seconds.
-     */
+    /** How long one frame may take from its first byte to its last, so a slow drip cannot hold a thread. */
     static final int FRAME_DEADLINE_MILLIS = 30_000;
 
     private final CotListener listener;
@@ -95,10 +55,7 @@ public class UnicastCotServer {
     private volatile boolean running;
     private volatile String advertisedEndpoint;
 
-    /**
-     * Accepted connections, so {@link #stop} can close them. Left to the idle timeout, each could
-     * still hand a frame to the listener after the bridge was switched off.
-     */
+    /** Accepted connections, so {@link #stop} can close them. */
     private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
 
     private final AtomicInteger open = new AtomicInteger();
@@ -118,17 +75,12 @@ public class UnicastCotServer {
     }
 
     /**
-     * Binds and starts accepting.
+     * Binds the mesh interface's address, not the wildcard, so the port is not exposed on the other
+     * networks of this multi-homed host, and starts accepting.
      *
-     * <p>Bound to the mesh interface's address rather than the wildcard, deliberately. This host is
-     * multi-homed — that is the whole premise of the bridge — and a wildcard bind would expose a
-     * CoT ingestion port on the management network as well, where nothing should be speaking TAK.
-     *
-     * @param interfaceSpec the same interface name or address the multicast transport uses; empty
-     *                      falls back to the wildcard, with a warning, because a bridge that
-     *                      cannot name its own interface cannot advertise a usable endpoint either
-     * @throws IOException if the port cannot be bound, which the caller reports rather than
-     *                     leaving an advertised endpoint that refuses connections
+     * @param interfaceSpec the interface name or address the multicast transport uses; empty binds the
+     *                      wildcard, with a warning
+     * @throws IOException if the port cannot be bound
      */
     public synchronized void start(String interfaceSpec, int port) throws IOException {
         if (running) return;
@@ -161,13 +113,7 @@ public class UnicastCotServer {
             + "messages arrive here", advertisedEndpoint);
     }
 
-    /**
-     * The {@code <contact endpoint>} value to advertise, or null when not running.
-     *
-     * <p>An operator's client copies this verbatim out of the beacon and connects to it, so it must
-     * name an address reachable <em>from the mesh</em> — which is why it is derived from the bound
-     * socket rather than from a configured hostname that may resolve differently over there.</p>
-     */
+    /** The {@code <contact endpoint>} to advertise, taken from the bound socket; null when not running. */
     public String advertisedEndpoint() {
         return running ? advertisedEndpoint : null;
     }
@@ -176,6 +122,7 @@ public class UnicastCotServer {
         return running;
     }
 
+    /** Accepts connections until the listener stops, serving each admitted one on its own thread. */
     private void acceptLoop() {
         while (running) {
             Socket client;
@@ -186,24 +133,7 @@ public class UnicastCotServer {
                 Log.warn("unicast CoT accept failed", e);
                 continue;
             }
-
-            if (open.get() >= MAX_CONNECTIONS) {
-                rejected.incrementAndGet();
-                Log.warn("refusing a CoT connection from {}: {} already open",
-                    client.getInetAddress(), MAX_CONNECTIONS);
-                closeQuietly(client);
-                continue;
-            }
-            if (openFrom(client.getInetAddress()) >= MAX_CONNECTIONS_PER_SOURCE) {
-                // Debug, not warn: this is the cap working as intended against one misbehaving
-                // host, which can retry far faster than anyone should read a log. The refused
-                // counter on the admin page is where it shows.
-                rejected.incrementAndGet();
-                Log.debug("refusing a CoT connection from {}: it already has {} open",
-                    client.getInetAddress(), MAX_CONNECTIONS_PER_SOURCE);
-                closeQuietly(client);
-                continue;
-            }
+            if (!admit(client)) continue;
 
             clients.add(client);
             if (!running) {                                      // stop() swept before the add
@@ -211,20 +141,44 @@ public class UnicastCotServer {
                 closeQuietly(client);
                 return;
             }
-
-            accepted.incrementAndGet();
-            open.incrementAndGet();
-            Thread worker = new Thread(() -> {
-                try {
-                    serve(client);
-                } finally {
-                    clients.remove(client);
-                    open.decrementAndGet();
-                }
-            }, "samessage-unicast-" + client.getInetAddress().getHostAddress());
-            worker.setDaemon(true);
-            worker.start();
+            startWorker(client);
         }
+    }
+
+    /** Whether a new connection fits under the global and per-source caps; a refused one is closed. */
+    private boolean admit(Socket client) {
+        if (open.get() >= MAX_CONNECTIONS) {
+            rejected.incrementAndGet();
+            Log.warn("refusing a CoT connection from {}: {} already open",
+                client.getInetAddress(), MAX_CONNECTIONS);
+            closeQuietly(client);
+            return false;
+        }
+        if (openFrom(client.getInetAddress()) >= MAX_CONNECTIONS_PER_SOURCE) {
+            // Debug: one host can retry far faster than anyone reads a log; the counter shows it.
+            rejected.incrementAndGet();
+            Log.debug("refusing a CoT connection from {}: it already has {} open",
+                client.getInetAddress(), MAX_CONNECTIONS_PER_SOURCE);
+            closeQuietly(client);
+            return false;
+        }
+        return true;
+    }
+
+    /** Serves an admitted connection on its own daemon thread, freeing its slot when it ends. */
+    private void startWorker(Socket client) {
+        accepted.incrementAndGet();
+        open.incrementAndGet();
+        Thread worker = new Thread(() -> {
+            try {
+                serve(client);
+            } finally {
+                clients.remove(client);
+                open.decrementAndGet();
+            }
+        }, "samessage-unicast-" + client.getInetAddress().getHostAddress());
+        worker.setDaemon(true);
+        worker.start();
     }
 
     /** Connections currently open from one address. The set is at most 32 long, so a scan is fine. */
@@ -236,10 +190,7 @@ public class UnicastCotServer {
         return count;
     }
 
-    /**
-     * Reads frames from one connection until it ends, is idle too long, takes too long over one
-     * frame, or sends nonsense.
-     */
+    /** Reads frames from one connection until it closes, idles out, misses a frame deadline or sends nonsense. */
     private void serve(Socket client) {
         InetAddress source = client.getInetAddress();
         Log.debug("CoT connection from {}", source);
@@ -249,8 +200,7 @@ public class UnicastCotServer {
             InputStream in = new BufferedInputStream(deadline);
 
             while (running) {
-                // Between frames the connection may sit quiet for the idle timeout: ATAK leaves it
-                // open after sending. The deadline starts with the first byte of the next frame.
+                // Between frames only the idle timeout applies; the deadline starts at a frame's first byte.
                 deadline.disarm();
                 in.mark(1);
                 if (in.read() < 0) return;                      // peer closed cleanly
@@ -261,15 +211,12 @@ public class UnicastCotServer {
                 try {
                     frame = TakFrame.readStream(in);
                 } catch (CotParseException e) {
-                    // Unlike a datagram, a stream cannot be resynchronised after a bad frame: the
-                    // read position is now somewhere inside a message of unknown length. Dropping
-                    // the connection is the only honest recovery, and the peer will reconnect.
+                    // A stream cannot resynchronise after a bad frame, so the connection is dropped.
                     decodeFailures.incrementAndGet();
-                    Log.debug("undecodable CoT from {}, closing the connection: {}", source, e.getMessage());
+                    Log.debug("undecodable CoT from {}, closing the connection", source, e);
                     return;
                 } catch (RuntimeException | StackOverflowError e) {
-                    // A codec defect, handled as the multicast receive loop handles it: drop the
-                    // input rather than let the failure end the thread with nothing recorded.
+                    // A codec defect, handled as the multicast receive loop handles it.
                     decodeFailures.incrementAndGet();
                     Log.warn("the decoder failed on CoT from {}; closing the connection", source, e);
                     return;
@@ -280,23 +227,13 @@ public class UnicastCotServer {
                 received.incrementAndGet();
                 dispatch(frame, source);
             }
-        } catch (SocketTimeoutException e) {
-            Log.debug("closing the CoT connection from {}: {}", source, e.getMessage());
-        } catch (SocketException e) {
-            Log.debug("CoT connection from {} reset: {}", source, e.getMessage());
         } catch (IOException e) {
-            Log.debug("CoT connection from {} failed: {}", source, e.getMessage());
+            // Idle timeouts, missed frame deadlines and resets all end a connection routinely.
+            Log.debug("CoT connection from {} closed", source, e);
         }
     }
 
-    /**
-     * Hands a frame to the same receive path multicast traffic uses.
-     *
-     * <p>The channel is chosen from the event rather than from the transport, because a unicast
-     * connection is not a multicast group and could carry either kind. Reporting the kind the event
-     * actually is keeps one dispatch in the manager — loop guard, version observation and room
-     * routing all stay in a single place — instead of a second, subtly different copy.</p>
-     */
+    /** Hands a frame to the multicast receive path, on the channel its event type belongs to. */
     private void dispatch(TakFrame.Decoded frame, InetAddress source) {
         CotEvent event = frame.event();
         MulticastTransport.Channel channel =
@@ -305,11 +242,13 @@ public class UnicastCotServer {
                 : MulticastTransport.Channel.CHAT;
         try {
             listener.onCot(channel, frame, source);
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
+            // A listener fault ends neither this connection nor its worker thread.
             Log.warn("listener failed handling CoT from {}", source, e);
         }
     }
 
+    /** Stops accepting and closes every open connection. */
     public synchronized void stop() {
         if (!running) return;
         running = false;
@@ -324,7 +263,7 @@ public class UnicastCotServer {
         if (thread != null) thread.interrupt();
         acceptor = null;
 
-        // Closing a socket is likewise what unblocks its worker parked in a read.
+        // Likewise, closing a connection unblocks its worker parked in a read.
         for (Socket client : clients) closeQuietly(client);
 
         Log.info("SAMessage unicast CoT listener stopped");
@@ -340,12 +279,7 @@ public class UnicastCotServer {
                         long received, long decodeFailures, long refused) {
     }
 
-    // ── address resolution ──────────────────────────────────────────────────────
-
-    /**
-     * Resolves the same interface spec the multicast transport accepts — a name ({@code ens35}) or
-     * any address bound to it — down to the single IPv4 address to bind and advertise.
-     */
+    /** The IPv4 address to bind and advertise, from an interface name ({@code ens35}) or an address on it. */
     static InetAddress resolveAddress(String spec) {
         if (spec == null || spec.isBlank()) return null;
         String wanted = spec.strip();
@@ -366,7 +300,7 @@ public class UnicastCotServer {
                 if (byName && firstV4 != null) return firstV4;
             }
         } catch (SocketException e) {
-            Log.warn("could not enumerate interfaces to resolve '{}': {}", spec, e.getMessage());
+            Log.warn("could not enumerate interfaces to resolve '{}'", spec, e);
         }
         return null;
     }
@@ -375,19 +309,14 @@ public class UnicastCotServer {
     private static String localAddress() {
         try {
             return InetAddress.getLocalHost().getHostAddress();
-        } catch (IOException e) {
+        } catch (UnknownHostException unresolvable) {
             return "0.0.0.0";
         }
     }
 
     /**
-     * The socket's input with a per-frame deadline on top of the idle timeout.
-     *
-     * <p>Sits beneath the {@link BufferedInputStream}, where every read really is a socket read,
-     * and before each one sets the socket timeout to whatever is left of the deadline. That turns
-     * "this frame took too long" into the same {@link SocketTimeoutException} an idle connection
-     * already produces, so there is one way a connection times out rather than two, and no extra
-     * thread watching the clock.</p>
+     * The socket's input with a per-frame deadline on top of the idle timeout. Before each read it
+     * sets the socket timeout to what is left of the deadline, so both limits end the same way.
      */
     private static final class FrameDeadline extends FilterInputStream {
         private final Socket socket;
@@ -432,7 +361,7 @@ public class UnicastCotServer {
         }
     }
 
-    private static void closeQuietly(java.io.Closeable c) {
+    private static void closeQuietly(Closeable c) {
         try {
             c.close();
         } catch (IOException ignored) {

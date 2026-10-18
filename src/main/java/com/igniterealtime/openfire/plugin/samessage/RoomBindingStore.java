@@ -1,5 +1,6 @@
 package com.igniterealtime.openfire.plugin.samessage;
 
+import com.igniterealtime.openfire.plugin.samessage.cot.GeoChatMessage;
 import org.jivesoftware.util.JiveGlobals;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -9,20 +10,13 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 /**
- * Persists the room-to-ATAK-conversation bindings and answers lookups in both directions.
- *
- * <p>Storage is {@link JiveGlobals} keyed by room JID, with a separate index property listing the
- * bound rooms — the same shape the sister federation plugin uses, chosen again here because it
- * needs no schema, survives plugin reloads, and is visible and editable in the admin console's
- * system-properties page when something needs unpicking by hand.</p>
- *
- * <p>Both directions of lookup are hot paths: every inbound GeoChat message needs
- * {@link #forChatroom} and every outbound room message needs {@link #forRoom}, so a reverse index
- * is maintained alongside the forward map rather than scanning on each call.</p>
+ * Stores the room bindings in Openfire properties and looks them up in both directions: by room
+ * for outbound messages and by ATAK conversation for inbound ones.
  */
 public class RoomBindingStore {
 
@@ -34,16 +28,10 @@ public class RoomBindingStore {
     /** roomJid → binding. */
     private final Map<String, RoomBinding> byRoom = new ConcurrentHashMap<>();
 
-    /**
-     * Lower-cased ATAK chatroom name → room JIDs bound to it. Several rooms may legitimately
-     * follow the same conversation (a team room and an "everything" archive room, say), so the
-     * value is a list. Keyed case-insensitively because ATAK team names arrive with inconsistent
-     * capitalisation across client versions.
-     */
+    /** Lower-cased conversation name → the rooms bound to it; ATAK capitalises team names inconsistently. */
     private final Map<String, List<String>> byChatroom = new ConcurrentHashMap<>();
 
-    // ── lifecycle ───────────────────────────────────────────────────────────────
-
+    /** Reads every stored binding, skipping any that cannot be read. */
     public synchronized void load() {
         byRoom.clear();
         byChatroom.clear();
@@ -56,8 +44,8 @@ public class RoomBindingStore {
             if (jid.isEmpty()) continue;
             try {
                 byRoom.put(jid, read(jid));
-            } catch (Exception e) {
-                Log.warn("skipping unreadable binding for {}: {}", jid, e.getMessage());
+            } catch (RuntimeException e) {
+                Log.warn("skipping unreadable binding for {}", jid, e);
             }
         }
         reindex();
@@ -68,21 +56,19 @@ public class RoomBindingStore {
         RoomBinding b = new RoomBinding(roomJid);
         String p = PROP_PREFIX + roomJid + ".";
         b.enabled = JiveGlobals.getBooleanProperty(p + "enabled", false);
-        b.chatroom = JiveGlobals.getProperty(p + "chatroom", com.igniterealtime.openfire.plugin.samessage.cot.GeoChatMessage.ALL_CHAT_ROOMS);
+        b.chatroom = JiveGlobals.getProperty(p + "chatroom", GeoChatMessage.ALL_CHAT_ROOMS);
         b.showMeshOccupants = JiveGlobals.getBooleanProperty(p + "occupants", true);
         b.egressMaxPerMinute = JiveGlobals.getIntProperty(p + "rate", 0);
         try {
             b.direction = RoomBinding.Direction.valueOf(
                 JiveGlobals.getProperty(p + "direction", RoomBinding.Direction.BOTH.name()));
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException unknown) {
             // A hand-edited or downgraded value must not disable the binding silently.
             Log.warn("{}: unrecognised direction, defaulting to BOTH", roomJid);
             b.direction = RoomBinding.Direction.BOTH;
         }
         return b;
     }
-
-    // ── mutation ────────────────────────────────────────────────────────────────
 
     /** Creates or replaces a binding and writes it through to storage. */
     public synchronized void save(RoomBinding binding) {
@@ -133,23 +119,17 @@ public class RoomBindingStore {
         byChatroom.putAll(rebuilt);
     }
 
-    // ── lookup ──────────────────────────────────────────────────────────────────
-
     /** The binding for a room, or null if the room is not bridged. */
     public RoomBinding forRoom(String roomJid) {
         return roomJid == null ? null : byRoom.get(roomJid);
     }
 
-    /**
-     * Every binding whose ATAK conversation matches, whether or not it is currently active —
-     * callers filter on {@link RoomBinding#ingressActive()} so that a disabled binding can still
-     * be reported in diagnostics rather than looking like a missing one.
-     */
+    /** Every binding following this conversation, active or not; callers check {@link RoomBinding#ingressActive()}. */
     public List<RoomBinding> forChatroom(String chatroom) {
         if (chatroom == null) return List.of();
         List<String> jids = byChatroom.get(key(chatroom));
         if (jids == null) return List.of();
-        return jids.stream().map(byRoom::get).filter(java.util.Objects::nonNull).collect(Collectors.toList());
+        return jids.stream().map(byRoom::get).filter(Objects::nonNull).collect(Collectors.toList());
     }
 
     public Collection<RoomBinding> all() {

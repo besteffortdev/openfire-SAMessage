@@ -14,13 +14,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Making a mesh operator appear in an ordinary contact list.
- *
- * <p>Two pieces are pure and are covered here; the rest needs a live {@code XMPPServer} for
- * {@code GroupManager}. Both fail silently if they are wrong, which is why they are worth pinning
- * down: an audience list parsed wrongly shares the contacts with nobody and looks exactly like the
- * feature being switched off, and a presence stanza built wrongly leaves every operator showing as
- * permanently offline in every client — a state no error is ever raised about.</p>
+ * The pure parts of contact-list sharing: parsing the audience list and building presence. Both
+ * fail silently when wrong, sharing contacts with nobody or showing every operator offline.
  */
 class MeshRosterGroupTest {
 

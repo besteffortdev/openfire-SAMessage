@@ -16,12 +16,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Exercises the CoT codecs against the real message shapes ATAK, WinTAK and iTAK put on the wire.
- *
- * <p>The XML samples here are verbatim captures published by other TAK implementations rather than
- * invented examples, so they carry the quirks that matter: two-digit fractional seconds, a WinTAK
- * machine-SID contact UID full of dashes, a team chat with a nested {@code <hierarchy>} block, and
- * {@code hae="9999999"} written without a decimal point.</p>
+ * The CoT codecs against verbatim captures from ATAK, WinTAK and iTAK, quirks included: two-digit
+ * fractional seconds, machine-SID UIDs, nested {@code <hierarchy>} blocks, {@code hae="9999999"}.
  */
 class CotCodecTest {
 

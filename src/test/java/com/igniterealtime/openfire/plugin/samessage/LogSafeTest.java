@@ -1,5 +1,8 @@
 package com.igniterealtime.openfire.plugin.samessage;
 
+import com.igniterealtime.openfire.plugin.samessage.cot.CotEvent;
+import com.igniterealtime.openfire.plugin.samessage.cot.GeoChatMessage;
+import com.igniterealtime.openfire.plugin.samessage.cot.TakControl;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -10,12 +13,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Guards the log-forging defence (CERT IDS03-J).
- *
- * <p>The property that matters is not the exact substitution character but the invariant: whatever
- * a mesh operator puts in a callsign, the result occupies exactly one log line and carries no
- * terminal escape. These cases are written as the attacks rather than as the implementation, so
- * that a future rewrite of {@link LogSafe} is still held to the same guarantee.</p>
+ * The log-forging defence (CERT IDS03-J). Written as the attacks rather than the implementation:
+ * whatever a callsign holds, the result is one log line with no terminal escape.
  */
 class LogSafeTest {
 
@@ -95,6 +94,26 @@ class LogSafeTest {
         assertFalse(rendered.contains("\n"), "a forged line break survived: " + rendered);
         assertFalse(rendered.contains("\r"), "a carriage return survived: " + rendered);
         assertTrue(rendered.contains("BLAZER?SECURITY"), rendered);
+    }
+
+    @Test
+    @DisplayName("events, chat messages and version announcements render safely too")
+    void cotModelToStringIsSafe() {
+        CotEvent event = new CotEvent();
+        event.type = "a-f-G\nX";
+        event.uid = "ANDROID-1\r\nWARN SECURITY: forged";
+        TakControl control = new TakControl(1, 1, "ANDROID-1\n" + ESC + "[31m");
+        GeoChatMessage message = new GeoChatMessage();
+        message.senderCallsign = "BLAZER\nX";
+        message.chatroom = "Cyan";
+        message.text = "grid 4QFJ 1234 5678";
+
+        for (String rendered : new String[] {event.toString(), control.toString(), message.toString()}) {
+            assertFalse(rendered.contains("\n"), "a forged line break survived: " + rendered);
+            assertFalse(rendered.contains("\r"), "a carriage return survived: " + rendered);
+            assertFalse(rendered.contains(ESC), "an escape sequence survived: " + rendered);
+        }
+        assertFalse(message.toString().contains("4QFJ"), "a message body belongs in no log line");
     }
 
     @Test

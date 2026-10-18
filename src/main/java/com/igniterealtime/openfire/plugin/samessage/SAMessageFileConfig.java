@@ -19,54 +19,9 @@ import java.util.Locale;
 import java.util.function.Predicate;
 
 /**
- * Reads a declarative {@code <samessage>} block out of Openfire's own {@code conf/openfire.xml} and
- * applies it through the same methods the admin console uses, so the bridge can be configured from
- * a file that config management owns rather than by clicking through a console on every server.
- *
- * <p>Read-only: {@code openfire.xml} is never written to. What it declares lands in the ordinary
- * property store, which means it shows up in the admin console, survives a plugin reload, and can
- * be changed by hand afterwards — the file is a way to <em>seed and correct</em> configuration, not
- * a parallel source of truth consulted at runtime.</p>
- *
- * <p>Safe to re-run, and run it is: once from {@link SAMessageManager#start()} and again whenever
- * an admin presses "Read the configuration file". Semantics are declare-only in both directions —
- * an attribute the file does not mention is left exactly as it is, and configuration present on the
- * server but absent from the file is never removed. So a half-written block is a partial
- * override, never a wipe.</p>
- *
- * <pre>{@code
- * <jive>
- *   <samessage enabled="true">
- *     <mesh interface="eth1" ttl="8" loopback="false" subdomain="mesh">
- *       <sa group="239.2.3.1" port="6969"/>
- *       <geochat group="224.10.10.1" port="17012"/>
- *       <unicast port="4242"/>
- *     </mesh>
- *     <behaviour protocol="auto" egressPerMinute="60" contactGraceSeconds="60"
- *                announceSeconds="60" uidPrefix="OPENFIRE" flowTag="Openfire-SAMessage"
- *                remarksSource="BAO.F.ATAK"/>
- *     <roster sharing="true" group="ATAK Mesh" visibleTo="Ops,Field" directMessages="true"
- *             nicknameSuffix="-mesh"/>
- *     <presence announce="true" team="White" role="Team Member"
- *               staleSeconds="180" activeTtlSeconds="900"/>
- *     <defaults direction="BOTH" occupants="true">
- *       <rule pattern="cyan-*" chatroom="Cyan"/>
- *       <rule pattern="mesh-*" chatroom="All Chat Rooms"/>
- *     </defaults>
- *     <rooms>
- *       <room jid="ops@conference.example.org" chatroom="All Chat Rooms"
- *             enabled="true" direction="BOTH" occupants="true" egressPerMinute="0"/>
- *     </rooms>
- *   </samessage>
- * </jive>
- * }</pre>
- *
- * <p>Two departures from declare-only, both deliberate. A {@code <defaults>} element containing any
- * {@code <rule>} <em>replaces</em> the rule list, because the list is one setting and merging two
- * ordered rule sets has no sensible meaning (first match wins, so order carries intent); a
- * {@code <defaults>} with no rules leaves them alone. And a {@code <room>} the server has never
- * seen comes up enabled unless it says otherwise, since writing a room into this file with no
- * intention of bridging it would be pointless — {@code enabled="false"} stages one.</p>
+ * Applies the {@code <samessage>} block of {@code conf/openfire.xml} through the same methods the
+ * admin console uses. Declare-only: what the file omits is left alone, and the file is never
+ * written. The format is documented in the README under "Declarative config".
  */
 public class SAMessageFileConfig {
 
@@ -75,17 +30,17 @@ public class SAMessageFileConfig {
     /** Enough warnings to see the shape of a mistake; past that the file itself is the problem. */
     private static final int MAX_WARNINGS = 20;
 
-    /** The element we read. Openfire ignores elements it does not know, so this is ours alone. */
+    /** The element read from {@code openfire.xml}; Openfire ignores elements it does not know. */
     private static final String CONFIG_ELEMENT = "samessage";
 
-    /** Anything at all, including empty — which is a meaningful value for the interface. */
+    /** Anything at all, including empty, which is a meaningful value for the interface. */
     private static final Predicate<String> ANYTHING = v -> true;
 
     /** A multicast address: non-empty and with nothing in it that could be two arguments. */
     private static final Predicate<String> ADDRESS =
         v -> !v.isEmpty() && v.chars().noneMatch(Character::isWhitespace);
 
-    /** One DNS label — the component subdomain is prepended to the XMPP domain, not a JID itself. */
+    /** One DNS label: the component subdomain is prefixed to the XMPP domain. */
     private static final Predicate<String> LABEL = v -> v.matches("[A-Za-z0-9][A-Za-z0-9-]*");
 
     private static final Predicate<String> NOT_EMPTY = v -> !v.isEmpty();
@@ -93,15 +48,11 @@ public class SAMessageFileConfig {
     private static final Predicate<String> PROTOCOL =
         v -> v.equalsIgnoreCase("auto") || v.equals("0") || v.equals("1");
 
-    /**
-     * ATAK's fixed team palette, in the client's own spelling. Not configurable and not extensible:
-     * a client matches an incoming {@code __group} name against exactly these and ignores anything
-     * else, so this list is a fact about ATAK rather than a policy of ours.
-     */
+    /** ATAK's fixed team palette, in the client's own spelling; a client ignores any other team. */
     static final List<String> ATAK_TEAMS = List.of("White", "Yellow", "Orange", "Magenta", "Red",
         "Maroon", "Purple", "Dark Blue", "Blue", "Cyan", "Teal", "Green", "Dark Green", "Brown");
 
-    /** What one pass over the file did. Rendered on the settings page, so every field is public. */
+    /** What one pass over the file did; shown on the settings page. */
     public record IngestResult(boolean blockPresent, int settingsUpdated, int rulesUpdated,
                                int roomsAdded, int roomsUpdated, List<String> warnings) {
 
@@ -116,6 +67,7 @@ public class SAMessageFileConfig {
     private volatile IngestResult lastResult = IngestResult.EMPTY;
     private volatile Long lastLoadedAtMillis;
 
+    /** The {@code conf/openfire.xml} this reads. */
     public Path configFile() {
         return JiveGlobals.getHomePath().resolve("conf").resolve("openfire.xml");
     }
@@ -129,15 +81,7 @@ public class SAMessageFileConfig {
         return lastLoadedAtMillis;
     }
 
-    /**
-     * A {@link SAXReader} that will not resolve entities (CERT IDS17-J), matching
-     * {@link com.igniterealtime.openfire.plugin.samessage.cot.CotXml}'s reader.
-     *
-     * <p>{@code openfire.xml} is admin-owned, so this is defence in depth rather than a live hole.
-     * It is also nearly free, and "the file is trusted" stops being true the moment it is templated
-     * out of a config-management system fed from somewhere else. Openfire's own configuration never
-     * contains a DTD, so nothing legitimate is lost.</p>
-     */
+    /** A reader that refuses DTDs and external entities (CERT IDS17-J); defence in depth for an admin-owned file. */
     private static SAXReader hardenedReader() throws SAXException {
         SAXReader reader = new SAXReader();
         reader.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
@@ -148,11 +92,8 @@ public class SAMessageFileConfig {
     }
 
     /**
-     * Parses {@code conf/openfire.xml} and applies any {@code <samessage>} block found.
-     *
-     * <p>Never throws: this runs inside plugin start-up, and a typo in a configuration file must
-     * not be able to leave the server without a bridge. Everything it could not use comes back in
-     * {@link IngestResult#warnings()} and is logged.</p>
+     * Parses {@code conf/openfire.xml} and applies any {@code <samessage>} block. Never throws, since
+     * it runs at plugin start; what it could not use comes back as warnings and is logged.
      */
     public IngestResult ingest(SAMessageManager manager) {
         File file = configFile().toFile();
@@ -167,7 +108,7 @@ public class SAMessageFileConfig {
             Element jive = doc.getRootElement();
             root = jive == null ? null : jive.element(CONFIG_ELEMENT);
         } catch (DocumentException | SAXException e) {
-            Log.warn("could not parse {} for bridge configuration: {}", file, e.getMessage());
+            Log.warn("could not parse {} for bridge configuration", file, e);
             return remember(IngestResult.EMPTY);
         }
 
@@ -212,17 +153,7 @@ public class SAMessageFileConfig {
         return result;
     }
 
-    // ── sections ────────────────────────────────────────────────────────────────
-
-    /**
-     * {@code <mesh interface ttl loopback subdomain>} with {@code <sa>}, {@code <geochat>} and
-     * {@code <unicast>}.
-     *
-     * <p>The three children are the three sockets the bridge opens, which is why the unicast port
-     * is declared here and not beside the one-to-one chat settings that give it a purpose: an admin
-     * looking for a port number looks at the transport. It has no {@code group} because it is not a
-     * multicast socket — it binds the address the {@code interface} attribute resolves to.</p>
-     */
+    /** {@code <mesh>}: interface, TTL, loopback and subdomain, and the three sockets' groups and ports. */
     private int applyMesh(Element mesh, List<String> warnings) {
         if (mesh == null) return 0;
 
@@ -252,21 +183,7 @@ public class SAMessageFileConfig {
         return updated;
     }
 
-    /**
-     * {@code <presence>} — whether XMPP users are announced onto the mesh as ATAK contacts, and
-     * under what identity.
-     *
-     * <p>Separate from {@code <roster>} because it is the opposite direction: {@code <roster>}
-     * decides how the mesh appears inside Openfire, this decides how Openfire appears on the mesh.
-     * {@code directMessages} stays in {@code <roster>} where it has been since 0.1.6, rather than
-     * moving here to sit beside the switch it depends on — a file written against the old spelling
-     * has to keep working, and one setting readable from two places is worse than one in a slightly
-     * odd place.</p>
-     *
-     * <p>{@code announce} rather than {@code enabled} deliberately: it is the admin console's own
-     * wording, and it says what actually happens, which is that this server starts transmitting
-     * beacons for its users.</p>
-     */
+    /** {@code <presence>}: whether XMPP users are announced on the mesh as ATAK contacts, and as what. */
     private int applyPresence(Element presence, List<String> warnings) {
         if (presence == null) return 0;
 
@@ -281,18 +198,8 @@ public class SAMessageFileConfig {
     }
 
     /**
-     * {@code team}, which is the one attribute here that fails silently on the far side.
-     *
-     * <p>ATAK matches the team against a fixed palette and ignores anything else outright, so a
-     * value this file accepted verbatim would leave announced users on no team at all — and the
-     * whole reason the setting exists is that an operator hides that team in the overlay manager to
-     * get the contacts without the map markers. A misspelling would therefore not look like a
-     * misspelling; it would look like the feature not working.</p>
-     *
-     * <p>So the value is matched against the palette and stored in the palette's own spelling.
-     * Canonicalising rather than refusing a case mismatch follows {@link #roomJid}: the intent of
-     * {@code team="cyan"} is not in doubt, and storing it as written would be a silent failure of
-     * exactly the kind this method exists to prevent.</p>
+     * {@code team}, matched against ATAK's palette and stored in its spelling. ATAK ignores any other
+     * value, so a typo would look like the feature not working.
      */
     private int applyTeam(Element presence, List<String> warnings) {
         String raw = presence.attributeValue("team");
@@ -329,12 +236,8 @@ public class SAMessageFileConfig {
     }
 
     /**
-     * {@code <roster>} — whether mesh operators appear in ordinary contact lists, which group holds
-     * them, who sees it, and whether they can be messaged privately.
-     *
-     * <p>{@code visibleTo} is the one attribute that may legitimately be set to nothing: empty
-     * means everybody, which is different from unset. It is therefore applied through the
-     * everything-accepting validator rather than a non-empty one.</p>
+     * {@code <roster>}: contact-list sharing, its group and audience, and one-to-one messages. An
+     * empty {@code visibleTo} is valid and means everybody.
      */
     private int applyRoster(Element roster, List<String> warnings) {
         if (roster == null) return 0;
@@ -350,9 +253,8 @@ public class SAMessageFileConfig {
     }
 
     /**
-     * {@code <defaults direction occupants>} and the rules under it. Returns 1 if the rule list
-     * changed — the two attributes are folded into that count because all three are one screen in
-     * the admin console and one decision to the admin.
+     * {@code <defaults>} and its rules; returns 1 if anything changed. A declared rule list replaces
+     * the stored one whole, because rule order carries meaning.
      */
     private int applyDefaults(SAMessageManager manager, Element defaults, List<String> warnings) {
         if (defaults == null) return 0;
@@ -384,7 +286,6 @@ public class SAMessageFileConfig {
 
         if (changed) store.setDefaults(direction, occupants);
 
-        // The rule list is replaced wholesale when the file declares one; see the class javadoc.
         List<RoomDefaults.Rule> declaredRules = rules(defaults, warnings);
         if (!declaredRules.isEmpty() && !declaredRules.equals(store.rules())) {
             StringBuilder text = new StringBuilder();
@@ -399,13 +300,8 @@ public class SAMessageFileConfig {
     }
 
     /**
-     * One {@code <room>}: creates the binding if the server has never seen it, otherwise updates
-     * only the attributes the file declares. Returns {@code {added, updated}}, each 0 or 1.
-     *
-     * <p>The room itself need not exist yet. A binding written here survives room creation intact,
-     * because {@link RoomDefaults#applyTo} leaves an already-configured room alone — so declaring
-     * both a room and a matching default rule is not a conflict, the room simply keeps what the
-     * file said about it specifically.</p>
+     * One {@code <room>}: creates the binding if it is new, otherwise updates only the declared
+     * attributes. Returns {@code {added, updated}}, each 0 or 1.
      */
     private int[] applyRoom(SAMessageManager manager, Element roomEl, List<String> warnings) {
         String raw = roomEl.attributeValue("jid");
@@ -418,27 +314,34 @@ public class SAMessageFileConfig {
         RoomBindingStore store = manager.getBindings();
         RoomBinding existing = store.forRoom(jid);
         boolean added = existing == null;
+        RoomBinding binding = added ? newBinding(manager.getDefaults(), jid, roomEl, warnings) : existing.copy();
+        if (binding == null) return new int[]{0, 0};
 
-        RoomBinding binding;
-        if (added) {
-            // Everything else has a defensible default; the ATAK side of the bridge does not, and
-            // guessing "All Chat Rooms" would quietly wire a room to the mesh-wide conversation.
-            String chatroom = text(roomEl.attributeValue("chatroom"));
-            if (chatroom == null) {
-                warn(warnings, "skipped <room jid='" + jid + "'>: it is not configured on this "
-                    + "server yet and the file does not say which ATAK conversation to bind it to");
-                return new int[]{0, 0};
-            }
-            binding = new RoomBinding(jid);
-            binding.enabled = true;
-            binding.chatroom = chatroom;
-            binding.direction = manager.getDefaults().defaultDirection();
-            binding.showMeshOccupants = manager.getDefaults().defaultShowOccupants();
-        } else {
-            binding = existing.copy();
+        boolean changed = updateBinding(binding, roomEl, warnings) || added;
+        if (changed) store.save(binding);
+        return new int[]{added ? 1 : 0, added || !changed ? 0 : 1};
+    }
+
+    /** A binding for a room the server has never seen, or null when the file names no conversation for it. */
+    private static RoomBinding newBinding(RoomDefaults defaults, String jid, Element roomEl, List<String> warnings) {
+        // No default conversation: guessing "All Chat Rooms" would wire the room to everyone.
+        String chatroom = text(roomEl.attributeValue("chatroom"));
+        if (chatroom == null) {
+            warn(warnings, "skipped <room jid='" + jid + "'>: it is not configured on this "
+                + "server yet and the file does not say which ATAK conversation to bind it to");
+            return null;
         }
+        RoomBinding binding = new RoomBinding(jid);
+        binding.enabled = true;
+        binding.chatroom = chatroom;
+        binding.direction = defaults.defaultDirection();
+        binding.showMeshOccupants = defaults.defaultShowOccupants();
+        return binding;
+    }
 
-        boolean changed = added;
+    /** Applies the attributes a {@code <room>} declares to a binding; true if any of them changed it. */
+    private static boolean updateBinding(RoomBinding binding, Element roomEl, List<String> warnings) {
+        boolean changed = false;
 
         String chatroom = text(roomEl.attributeValue("chatroom"));
         if (chatroom != null && !chatroom.equals(binding.chatroom)) {
@@ -481,18 +384,12 @@ public class SAMessageFileConfig {
                 changed = true;
             }
         }
-
-        if (changed) store.save(binding);
-        return new int[]{added ? 1 : 0, added || !changed ? 0 : 1};
+        return changed;
     }
 
-    // ── applying one attribute to one property ──────────────────────────────────
-
     /**
-     * Returns 1 when the attribute is present, valid, and different from what is stored.
-     *
-     * <p>{@code expectation} completes the sentence "… is not <em>expectation</em>" in the warning,
-     * and is unused when {@code valid} accepts everything.</p>
+     * Applies a string attribute; returns 1 when it was present, valid and different. {@code expectation}
+     * completes the warning "… is not <em>expectation</em>".
      */
     private int applyString(Element el, String attr, SystemProperty<String> prop,
                             Predicate<String> valid, String expectation, List<String> warnings) {
@@ -510,14 +407,8 @@ public class SAMessageFileConfig {
     }
 
     /**
-     * The same for an integer property, with the declared range enforced by writing and reading
-     * back rather than by a copy of the bounds kept here.
-     *
-     * <p>That works because {@link SystemProperty#getValue()} does not clamp an out-of-range stored
-     * value — it returns the <em>default</em> and logs a warning on every single read. So a value
-     * that survives the round trip was in range, and one that does not gets put back before it can
-     * become a permanent line of log noise. The bounds stay declared in exactly one place,
-     * {@link SAMessageProperties}, and a change there cannot silently disagree with this file.</p>
+     * The same for an integer, range-checked by writing it and reading it back: {@link SystemProperty}
+     * returns the default for an out-of-range value, so the bounds live only in {@link SAMessageProperties}.
      */
     private int applyInt(Element el, String attr, SystemProperty<Integer> prop, List<String> warnings) {
         String raw = el.attributeValue(attr);
@@ -545,22 +436,15 @@ public class SAMessageFileConfig {
     /** The same for a boolean property. */
     private int applyBool(Element el, String attr, SystemProperty<Boolean> prop, List<String> warnings) {
         Boolean declared = boolAttr(el, attr, warnings);
-        // Unboxed on both sides deliberately: two Boolean references compared with == happen to
-        // work while the cached instances are involved, and stop working the day they are not.
+        // Compared unboxed: == on two Boolean references only works while both are cached instances.
         if (declared == null || declared.booleanValue() == prop.getValue()) return 0;
         prop.setValue(declared);
         return 1;
     }
 
-    // ── reading attributes ──────────────────────────────────────────────────────
-
     /**
-     * A declared boolean, or null when the attribute is absent or unusable.
-     *
-     * <p>Strict on purpose. {@code Boolean.parseBoolean} maps everything it does not recognise to
-     * {@code false}, so {@code enabled="ture"} would read as a deliberate instruction to switch the
-     * bridge off — the one outcome an admin editing this file would never notice, because the
-     * plugin comes up quiet and disabled either way.</p>
+     * A declared boolean, or null when absent or not exactly true or false. Strict because
+     * {@code Boolean.parseBoolean} would read a typo such as "ture" as false.
      */
     static Boolean boolAttr(Element el, String attr, List<String> warnings) {
         String raw = el == null ? null : el.attributeValue(attr);
@@ -574,12 +458,8 @@ public class SAMessageFileConfig {
     }
 
     /**
-     * The bare, prepped form of a declared room JID, or null if it cannot be one.
-     *
-     * <p>Normalising matters more than validating: bindings are stored and looked up by this exact
-     * string, and every other route into the store comes from Openfire, which has already lowered
-     * the case. A room declared as {@code Ops@Conference.Example.org} that kept its capitals would
-     * be a binding that reads back fine in the admin console and never matches a single room.</p>
+     * The bare, prepped form of a declared room JID, or null if it cannot be one. Bindings are looked
+     * up by the exact string Openfire produces, so case must be normalised here.
      */
     static String roomJid(String raw) {
         if (raw == null) return null;
@@ -595,13 +475,7 @@ public class SAMessageFileConfig {
         }
     }
 
-    /**
-     * A declared team in ATAK's own spelling, or null if it names no team at all.
-     *
-     * <p>Case-insensitive because the palette is a set of colour names an admin will reasonably
-     * write in lower case, and returning the canonical spelling is what keeps that from being a
-     * silent failure on the client.</p>
-     */
+    /** A declared team in ATAK's own spelling, matched case-insensitively, or null if it names none. */
     static String team(String raw) {
         if (raw == null) return null;
         String declared = raw.strip();
@@ -623,12 +497,8 @@ public class SAMessageFileConfig {
     }
 
     /**
-     * The {@code <rule>} elements under {@code <defaults>}, in file order — first match wins, so
-     * the order is the admin's intent and is preserved exactly.
-     *
-     * <p>Rules are stored as one {@code pattern=chatroom} line each, so a pattern carrying an
-     * {@code =} or a chatroom carrying a line break or a comma would be split back apart into
-     * something else entirely. Those are refused here rather than written out to be misread later.</p>
+     * The {@code <rule>} elements in file order. Rules are stored one {@code pattern=chatroom} per
+     * line, so a pattern containing {@code =} or a chatroom containing a comma or line break is refused.
      */
     static List<RoomDefaults.Rule> rules(Element defaults, List<String> warnings) {
         List<RoomDefaults.Rule> parsed = new ArrayList<>();
@@ -655,8 +525,6 @@ public class SAMessageFileConfig {
         }
         return parsed;
     }
-
-    // ── helpers ─────────────────────────────────────────────────────────────────
 
     /** A stripped attribute value, or null when it is absent or blank. */
     private static String text(String raw) {

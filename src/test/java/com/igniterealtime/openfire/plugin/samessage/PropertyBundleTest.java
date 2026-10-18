@@ -21,31 +21,13 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Guards the plugin's resource bundle against drift.
- *
- * <p>Openfire resolves every {@link org.jivesoftware.util.SystemProperty}'s description through
- * {@code LocaleUtils.getLocalizedPluginString}, which looks up {@code system_property.<key>} in a
- * bundle named after the plugin. Both halves fail loudly and identically: a bundle that will not
- * load logs {@code "Unable to load bundle samessage_i18n"} with a stack trace, and a key missing
- * from a bundle that does load logs {@code "Missing resource for key: ..."} — once per property,
- * on every plugin load. Fifteen of either buries the log lines that matter.</p>
- *
- * <p>Neither is a runtime failure, so nothing else catches it: the plugin loads and works. Only a
- * human reading openfire.log notices, which is exactly the kind of defect that survives for
- * months. Hence this test — it fails the build the moment a property is added without its
- * description.</p>
- *
- * <p>This is deliberately a source-and-resource text comparison rather than reflection over
- * {@code SAMessageProperties}: touching those fields runs the static initialiser, and
- * {@code SystemProperty.Builder.build()} needs a live {@code XMPPServer}.</p>
+ * Every system property has a description in the plugin's resource bundle; a missing one only
+ * shows as log noise on every load. Compares source text, because touching
+ * {@code SAMessageProperties} would need a live {@code XMPPServer}.
  */
 class PropertyBundleTest {
 
-    /**
-     * The bundle base name Openfire computes for this plugin. Derived, not chosen:
-     * {@code plugin.replaceAll("\\W", "").toLowerCase() + "_i18n"} applied to plugin.xml's
-     * {@code <name>SAMessage</name>}.
-     */
+    /** The bundle name Openfire derives from plugin.xml's {@code <name>}: non-word characters dropped, lower-cased. */
     private static final String BUNDLE = "samessage_i18n";
 
     private static final Path PROPERTIES_SOURCE =

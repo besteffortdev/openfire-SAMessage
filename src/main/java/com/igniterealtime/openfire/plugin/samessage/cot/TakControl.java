@@ -1,17 +1,11 @@
 package com.igniterealtime.openfire.plugin.samessage.cot;
 
+import com.igniterealtime.openfire.plugin.samessage.LogSafe;
+
 /**
- * A peer's declaration of which TAK protocol versions it can decode.
- *
- * <p>On a mesh there is no server to negotiate with, so every device broadcasts one of these at
- * least once a minute and each listener keeps a table of what its neighbours understand. A sender
- * then transmits at the highest version <em>every</em> known contact supports, falling back to
- * version 0 (plain XML) when there is no overlap — which is how a fleet with one old client
- * degrades gracefully instead of splitting in two.</p>
- *
- * <p>Proto3 cannot distinguish "absent" from "zero", and the TAK spec resolves that ambiguity
- * explicitly: a zero in either version field means version 1, not version 0. {@link #minVersion()}
- * and {@link #maxVersion()} apply that rule; read them rather than the raw fields.</p>
+ * A peer's declaration of which TAK protocol versions it can decode, broadcast at least once a
+ * minute. Proto3 cannot tell "absent" from zero, so the spec reads a zero version as 1: use
+ * {@link #minVersion()} and {@link #maxVersion()}, not the raw fields.
  */
 public class TakControl {
 
@@ -20,10 +14,7 @@ public class TakControl {
     /** Raw wire value; 0 means "unset", which the spec defines as version 1. */
     public int maxProtoVersion;
 
-    /**
-     * UID of the announcing contact. May be empty when this TakControl is paired with a CotEvent
-     * in the same TakMessage, in which case the event's own uid identifies the sender.
-     */
+    /** UID of the announcing contact; may be empty when the same message carries an event that names it. */
     public String contactUid;
 
     public TakControl() {
@@ -48,8 +39,9 @@ public class TakControl {
         return version >= minVersion() && version <= maxVersion();
     }
 
+    /** A log-safe rendering. */
     @Override
     public String toString() {
-        return "TakControl[" + minVersion() + ".." + maxVersion() + ", uid=" + contactUid + "]";
+        return "TakControl[" + minVersion() + ".." + maxVersion() + ", uid=" + LogSafe.text(contactUid) + "]";
     }
 }

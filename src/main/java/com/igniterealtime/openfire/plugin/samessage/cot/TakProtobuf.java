@@ -1,47 +1,28 @@
 package com.igniterealtime.openfire.plugin.samessage.cot;
 
+import org.dom4j.Attribute;
 import org.dom4j.DocumentHelper;
 import org.dom4j.Element;
 import org.dom4j.Node;
 
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 
 /**
- * Codec for TAK protocol version 1 — the protobuf payload ATAK and WinTAK send in Mesh SA mode,
- * and the format worth using on a bandwidth-limited radio link (a position report costs roughly a
- * third of its XML equivalent).
- *
- * <h2>The detail split</h2>
- * {@code Detail} models only six common children of {@code <detail>} as typed messages; everything
- * else travels as {@code xmlDetail}, an opaque XML fragment. GeoChat's entire payload —
- * {@code __chat}, {@code chatgrp}, {@code remarks}, {@code marti}, {@code link} — lands in that
- * fragment, so a chat bridge has to handle both halves either way.
- *
- * <p>The protocol is strict about how the split is performed, and this class follows it literally:
- * a child element is only converted to its typed message if it appears exactly once, has no
- * children of its own, and carries <em>no attribute the typed message cannot represent</em>. A
- * {@code <contact>} that also has a {@code phone} attribute therefore travels whole in
- * {@code xmlDetail} rather than being silently truncated to endpoint+callsign. Anything not
- * converted stays in the fragment untouched, which is what makes an unknown detail child survive a
- * decode/encode round trip.</p>
- *
- * <p>Decoding applies the mirror-image rule, including the spec's tie-breaker for senders that got
- * it wrong: if {@code xmlDetail} already contains an element that a typed message would also
- * produce, the XML wins and the typed message is dropped.</p>
+ * Codec for TAK protocol version 1, the protobuf payload ATAK sends in Mesh SA mode. Six
+ * {@code <detail>} children have typed messages; everything else, all of GeoChat included, travels
+ * as the {@code xmlDetail} fragment. An element is converted only when nothing would be lost.
  */
 public final class TakProtobuf {
 
-    // ── TakMessage ──
     private static final int F_TAKMSG_CONTROL = 1;
     private static final int F_TAKMSG_EVENT = 2;
 
-    // ── TakControl ──
     private static final int F_CTRL_MIN = 1;
     private static final int F_CTRL_MAX = 2;
     private static final int F_CTRL_UID = 3;
 
-    // ── CotEvent ──
     private static final int F_EV_TYPE = 1;
     private static final int F_EV_ACCESS = 2;
     private static final int F_EV_QOS = 3;
@@ -58,7 +39,6 @@ public final class TakProtobuf {
     private static final int F_EV_LE = 14;
     private static final int F_EV_DETAIL = 15;
 
-    // ── Detail ──
     private static final int F_DET_XML = 1;
     private static final int F_DET_CONTACT = 2;
     private static final int F_DET_GROUP = 3;
@@ -68,9 +48,8 @@ public final class TakProtobuf {
     private static final int F_DET_TRACK = 7;
 
     /**
-     * The six {@code <detail>} children protobuf models natively, each paired with the exact set
-     * of attributes its typed message can carry. An element bearing anything outside its set is
-     * not convertible and must travel whole in {@code xmlDetail}.
+     * The {@code <detail>} children with typed messages, each with the attributes its message can
+     * carry. An element with any other attribute travels whole in {@code xmlDetail}.
      */
     private enum TypedDetail {
         CONTACT("contact", F_DET_CONTACT, "endpoint", "callsign"),
@@ -89,16 +68,10 @@ public final class TakProtobuf {
             this.field = field;
             this.attributes = attributes;
         }
-
-        boolean isNumeric() {
-            return this == STATUS || this == TRACK;
-        }
     }
 
     private TakProtobuf() {
     }
-
-    // ── decode ──────────────────────────────────────────────────────────────────
 
     /** Decodes a {@code TakMessage} payload (the bytes after the frame header). */
     public static TakMessage decode(byte[] data, int offset, int length) throws CotParseException {
@@ -141,8 +114,7 @@ public final class TakProtobuf {
 
     private static CotEvent readCotEvent(ProtoWire.Reader r) throws CotParseException {
         CotEvent e = new CotEvent();
-        // Protobuf carries no <event version>; it is a fixed part of the CoT schema, so the
-        // model default ("2.0") stands.
+        // Protobuf has no <event version>, so the model's default "2.0" stands.
         while (r.hasMore()) {
             int field = r.readTag();
             int wire = r.lastWireType();
@@ -168,9 +140,7 @@ public final class TakProtobuf {
                 default -> r.skipField();
             }
         }
-        // Proto3 omits zero-valued doubles, so an event with no altitude reads back as 0.0 rather
-        // than the 9999999 sentinel the model defaults to. That is the correct decode — protobuf
-        // says the sender wrote 0 — so leave it; do not re-apply the sentinel here.
+        // Proto3 omits zero doubles, so an absent altitude reads back as 0.0, not the sentinel. That is correct.
         return e;
     }
 
@@ -203,9 +173,7 @@ public final class TakProtobuf {
 
         for (TypedDetail kind : TypedDetail.values()) {
             Element el = typed[kind.ordinal()];
-            // Spec tie-breaker: a sender that failed to strip the element it also encoded typed
-            // leaves both on the wire. The XML fragment is authoritative — it is the lossless
-            // copy — so the typed message is discarded rather than producing a duplicate child.
+            // The spec's tie-breaker: when a sender sent an element in both forms, the XML copy wins.
             if (el != null && detail.element(kind.element) == null) {
                 detail.add(el);
             }
@@ -219,8 +187,7 @@ public final class TakProtobuf {
         while (r.hasMore()) {
             int field = r.readTag();
             int wire = r.lastWireType();
-            // Typed-message field numbers are 1-based positions in the same order as
-            // TypedDetail.attributes, which is how the two stay in step.
+            // Field numbers are 1-based positions in TypedDetail.attributes.
             if (field < 1 || field > kind.attributes.length) {
                 r.skipField();
                 continue;
@@ -240,13 +207,9 @@ public final class TakProtobuf {
                 el.addAttribute(name, value);
             }
         }
-        // Proto3 default values are indistinguishable from absent, so a message whose every field
-        // was defaulted yields an attribute-less element. Emitting <status/> for that would add a
-        // child the sender never wrote.
+        // Every field at its default is indistinguishable from the sender writing no such element.
         return el.attributeCount() == 0 ? null : el;
     }
-
-    // ── encode ──────────────────────────────────────────────────────────────────
 
     /** Encodes a {@code TakMessage} payload (frame header not included — see {@link TakFrame}). */
     public static byte[] encode(TakMessage msg) {
@@ -287,7 +250,7 @@ public final class TakProtobuf {
         return w;
     }
 
-    /** Performs the sender-side detail split described in the class javadoc. */
+    /** Splits {@code <detail>} into typed messages and the {@code xmlDetail} remainder. */
     private static ProtoWire.Writer writeDetail(Element detail) {
         ProtoWire.Writer w = new ProtoWire.Writer();
         Element remainder = detail.createCopy();
@@ -308,26 +271,13 @@ public final class TakProtobuf {
     }
 
     /**
-     * Encodes one detail child as its typed message, or returns null when the element is not
-     * losslessly convertible — an unrepresentable attribute, a nested child, or a value that will
-     * not parse as the field's type. A null answer sends the whole element to {@code xmlDetail}
-     * instead, which is what keeps the conversion lossless.
+     * Encodes one detail child as its typed message, or returns null when that would lose something:
+     * an unknown attribute, a child element, or a value that is not a number where one is required.
      */
     private static ProtoWire.Writer writeTypedDetail(TypedDetail kind, Element el) {
         if (!el.elements().isEmpty()) return null;
         if (el.getTextTrim() != null && !el.getTextTrim().isEmpty()) return null;
-
-        for (Object o : el.attributes()) {
-            String name = ((org.dom4j.Attribute) o).getName();
-            boolean known = false;
-            for (String a : kind.attributes) {
-                if (a.equals(name)) {
-                    known = true;
-                    break;
-                }
-            }
-            if (!known) return null;
-        }
+        if (!hasOnlyTypedAttributes(kind, el)) return null;
 
         ProtoWire.Writer w = new ProtoWire.Writer();
         for (int i = 0; i < kind.attributes.length; i++) {
@@ -339,13 +289,13 @@ public final class TakProtobuf {
                     long battery = Long.parseLong(raw.trim());
                     if (battery < 0 || battery > 0xFFFFFFFFL) return null;
                     w.writeUInt32(field, (int) battery);
-                } catch (NumberFormatException nfe) {
+                } catch (NumberFormatException notANumber) {
                     return null;
                 }
             } else if (kind == TypedDetail.TRACK) {
                 try {
                     w.writeDouble(field, Double.parseDouble(raw.trim()));
-                } catch (NumberFormatException nfe) {
+                } catch (NumberFormatException notANumber) {
                     return null;
                 }
             } else {
@@ -355,10 +305,16 @@ public final class TakProtobuf {
         return w;
     }
 
-    /**
-     * Serialises everything inside {@code <detail>} without the enclosing tags or an XML header,
-     * which is exactly the shape {@code xmlDetail} is defined to hold.
-     */
+    /** Whether every attribute of the element has a field in its typed message. */
+    private static boolean hasOnlyTypedAttributes(TypedDetail kind, Element el) {
+        List<String> typed = Arrays.asList(kind.attributes);
+        for (Attribute attribute : el.attributes()) {
+            if (!typed.contains(attribute.getName())) return false;
+        }
+        return true;
+    }
+
+    /** Serialises the inside of {@code <detail>}, without its tags, which is what {@code xmlDetail} holds. */
     private static String innerXml(Element detail) {
         StringBuilder sb = new StringBuilder();
         for (Iterator<Node> it = detail.nodeIterator(); it.hasNext(); ) {
@@ -366,8 +322,6 @@ public final class TakProtobuf {
         }
         return sb.toString().trim();
     }
-
-    // ── small readers ───────────────────────────────────────────────────────────
 
     private static TypedDetail byField(int field) {
         for (TypedDetail k : TypedDetail.values()) {

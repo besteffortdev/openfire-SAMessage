@@ -18,29 +18,19 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Joins the ATAK multicast groups and moves datagrams in both directions.
- *
- * <p>ATAK uses two groups on two different ports — situational awareness on 239.2.3.1:6969 and
- * GeoChat on 224.10.10.1:17012 — so this owns one socket and one receive thread per
- * {@link Channel}. Each socket both sends and receives, which is what makes disabling multicast
- * loopback sufficient to stop the bridge hearing its own transmissions at the kernel level.</p>
- *
- * <p>Decoding happens on the receive thread and failures are counted, not thrown: this is a shared
- * segment where truncated packets and unrelated traffic are normal, and one bad datagram must
- * never stop the listener — not even one that trips a bug in the codec itself.</p>
+ * Joins ATAK's two multicast groups, situational awareness and GeoChat, with one socket and one
+ * receive thread each, and sends on them. A datagram that fails to decode is counted and dropped;
+ * nothing a sender can put in one stops the receive thread.
  */
 public class MulticastTransport {
 
     private static final Logger Log = LoggerFactory.getLogger(MulticastTransport.class);
 
-    /**
-     * Big enough for any UDP datagram. Undersizing this is a silent-corruption bug rather than an
-     * error — {@link DatagramPacket} truncates without telling you — and CoT events with a long
-     * xmlDetail can be far larger than the ~800 bytes a typical chat message occupies.
-     */
+    /** Big enough for any UDP datagram; a smaller buffer would truncate large CoT silently. */
     private static final int RECEIVE_BUFFER = 65535;
 
     /** Which kind of traffic a socket carries. */
@@ -73,11 +63,7 @@ public class MulticastTransport {
     }
 
     private final CotListener listener;
-    /**
-     * Replaced whole, never modified in place. {@link #send} and {@link #stats} read it without the
-     * lock, from room egress, the contact beacon and the admin page, while every settings save
-     * stops and restarts the transport under it.
-     */
+    /** Replaced whole, never modified in place, because {@link #send} and {@link #stats} read it unlocked. */
     private volatile List<Endpoint> endpoints = List.of();
     private volatile boolean running;
 
@@ -86,12 +72,10 @@ public class MulticastTransport {
     }
 
     /**
-     * Joins both groups and starts receiving.
+     * Joins both groups and starts receiving; on failure neither group stays joined.
      *
-     * @param interfaceSpec interface name ({@code eth1}) or an address on it ({@code 10.0.0.4});
-     *                      empty to let the OS choose
-     * @throws IOException if an interface cannot be resolved or a group cannot be joined — the
-     *                     caller reports this rather than leaving a half-started transport
+     * @param interfaceSpec interface name ({@code eth1}) or an address on it; empty lets the OS choose
+     * @throws IOException if an interface cannot be resolved or a group cannot be joined
      */
     public synchronized void start(String interfaceSpec,
                                    InetSocketAddress saGroup,
@@ -109,8 +93,6 @@ public class MulticastTransport {
             opened.add(open(Channel.SA, saGroup, netIf, ttl, loopback));
             opened.add(open(Channel.CHAT, chatGroup, netIf, ttl, loopback));
         } catch (IOException e) {
-            // Never leave one group joined and the other not; the bridge would look alive while
-            // silently missing half its traffic.
             closeAll(opened);
             throw e;
         }
@@ -118,7 +100,8 @@ public class MulticastTransport {
         endpoints = List.copyOf(opened);
         running = true;
         for (Endpoint ep : opened) {
-            ep.receiver = new Thread(() -> receiveLoop(ep), "samessage-rx-" + ep.channel.name().toLowerCase());
+            String name = "samessage-rx-" + ep.channel.name().toLowerCase(Locale.ROOT);
+            ep.receiver = new Thread(() -> receiveLoop(ep), name);
             ep.receiver.setDaemon(true);
             ep.receiver.start();
         }
@@ -128,12 +111,9 @@ public class MulticastTransport {
                           int ttl, boolean loopback) throws IOException {
         MulticastSocket socket = new MulticastSocket(null);
         try {
-            // Must precede bind, and matters here: ATAK itself may be running on this host, and
-            // two listeners on one multicast port is a normal arrangement.
+            // Before bind: ATAK itself may listen on the same port on this host.
             socket.setReuseAddress(true);
-            // Bind to the wildcard address rather than the group. Binding to the group address
-            // works on Linux and filters neatly, but is not portable and silently receives
-            // nothing on some stacks.
+            // The wildcard, not the group: binding to a group address is not portable.
             socket.bind(new InetSocketAddress(group.getPort()));
             socket.setOption(StandardSocketOptions.IP_MULTICAST_TTL, ttl);
             socket.setOption(StandardSocketOptions.IP_MULTICAST_LOOP, loopback);
@@ -147,6 +127,7 @@ public class MulticastTransport {
         }
     }
 
+    /** Receives, decodes and delivers datagrams until the transport stops; nothing a sender does ends it. */
     private void receiveLoop(Endpoint ep) {
         byte[] buffer = new byte[RECEIVE_BUFFER];
         DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
@@ -155,48 +136,55 @@ public class MulticastTransport {
             try {
                 packet.setData(buffer, 0, buffer.length);
                 ep.socket.receive(packet);
-                ep.received.incrementAndGet();
-
-                TakFrame.Decoded frame;
-                try {
-                    frame = TakFrame.decode(packet.getData(), packet.getOffset(), packet.getLength());
-                } catch (CotParseException e) {
-                    // Routine on a shared segment: other applications' traffic, truncated
-                    // datagrams, a client mid-upgrade. Count it and carry on.
-                    ep.decodeFailures.incrementAndGet();
-                    Log.debug("{}: undecodable {}-byte datagram from {}: {}",
-                        ep.channel, packet.getLength(), packet.getAddress(), e.getMessage());
-                    continue;
-                } catch (RuntimeException | StackOverflowError e) {
-                    // Not bad input but a codec defect that bad input found. Either one kills
-                    // this thread if it escapes — and with it every datagram on this group until
-                    // the plugin reloads, which is what one crafted packet did in 0.3.2. The
-                    // overflow is caught by name: it leaves the stack unwound and the thread
-                    // sound, which an OutOfMemoryError or a linkage error would not.
-                    ep.decodeFailures.incrementAndGet();
-                    Log.warn("{}: the decoder failed on a {}-byte datagram from {}; dropped it",
-                        ep.channel, packet.getLength(), packet.getAddress(), e);
-                    continue;
-                }
-
-                try {
-                    listener.onCot(ep.channel, frame, packet.getAddress());
-                } catch (Exception e) {
-                    // A listener fault must not kill the only thread reading this group.
-                    Log.warn("{}: listener failed handling a datagram from {}",
-                        ep.channel, packet.getAddress(), e);
-                }
             } catch (IOException e) {
                 if (!running || ep.socket.isClosed()) return;   // ordinary shutdown
                 Log.warn("{}: receive failed on {}", ep.channel, ep.group, e);
-                // Back off rather than spinning if the interface has gone away.
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
+                if (!pauseAfterFailure()) return;
+                continue;
             }
+            ep.received.incrementAndGet();
+            TakFrame.Decoded frame = decode(ep, packet);
+            if (frame != null) deliver(ep, frame, packet.getAddress());
+        }
+    }
+
+    /** The decoded datagram, or null if it was dropped as undecodable. */
+    private static TakFrame.Decoded decode(Endpoint ep, DatagramPacket packet) {
+        try {
+            return TakFrame.decode(packet.getData(), packet.getOffset(), packet.getLength());
+        } catch (CotParseException e) {
+            // Routine on a shared segment: other applications' traffic, truncated datagrams.
+            ep.decodeFailures.incrementAndGet();
+            Log.debug("{}: undecodable {}-byte datagram from {}", ep.channel, packet.getLength(),
+                packet.getAddress(), e);
+            return null;
+        } catch (RuntimeException | StackOverflowError e) {
+            // A codec defect that input found. Escaping, it would end the receive thread; a stack
+            // overflow leaves the thread sound, unlike other Errors, so it is caught by name.
+            ep.decodeFailures.incrementAndGet();
+            Log.warn("{}: the decoder failed on a {}-byte datagram from {}; dropped it",
+                ep.channel, packet.getLength(), packet.getAddress(), e);
+            return null;
+        }
+    }
+
+    /** Hands a frame to the listener; a listener fault must not end the only thread reading this group. */
+    private void deliver(Endpoint ep, TakFrame.Decoded frame, InetAddress source) {
+        try {
+            listener.onCot(ep.channel, frame, source);
+        } catch (RuntimeException e) {
+            Log.warn("{}: listener failed handling a datagram from {}", ep.channel, source, e);
+        }
+    }
+
+    /** Waits a second after a failed receive so a vanished interface does not spin; false if interrupted. */
+    private static boolean pauseAfterFailure() {
+        try {
+            Thread.sleep(1000);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 
@@ -219,33 +207,33 @@ public class MulticastTransport {
             return true;
         } catch (IOException e) {
             ep.sendFailures.incrementAndGet();
-            Log.warn("{}: send of {} bytes to {} failed: {}", channel, payload.length, ep.group, e.getMessage());
+            Log.warn("{}: send of {} bytes to {} failed", channel, payload.length, ep.group, e);
             return false;
         }
     }
 
+    /** Leaves both groups and stops the receive threads. */
     public synchronized void stop() {
         running = false;
         List<Endpoint> closing = endpoints;
         endpoints = List.of();
         for (Endpoint ep : closing) {
-            // Closing the socket is what unblocks the thread parked in receive().
+            // Closing the socket leaves its group and unblocks the thread parked in receive().
             ep.socket.close();
             if (ep.receiver != null) ep.receiver.interrupt();
         }
-        closeAll(closing);
         Log.info("SAMessage transport stopped");
     }
 
-    private static void closeAll(List<Endpoint> eps) {
-        for (Endpoint ep : eps) {
+    /** Leaves each group and closes its socket, which is closed even when leaving fails. */
+    private static void closeAll(List<Endpoint> endpoints) {
+        for (Endpoint ep : endpoints) {
             try {
-                if (!ep.socket.isClosed()) {
-                    ep.socket.leaveGroup(ep.group, ep.netIf);
-                    ep.socket.close();
-                }
+                ep.socket.leaveGroup(ep.group, ep.netIf);
             } catch (IOException e) {
-                Log.debug("{}: leaving {} failed during shutdown: {}", ep.channel, ep.group, e.getMessage());
+                Log.debug("{}: could not leave {}", ep.channel, ep.group, e);
+            } finally {
+                ep.socket.close();
             }
         }
     }
@@ -273,16 +261,11 @@ public class MulticastTransport {
         return null;
     }
 
-    // ── interface resolution ────────────────────────────────────────────────────
-
     /**
-     * Resolves the configured interface spec, accepting either a name or any address bound to it.
-     * Returns null when the spec is empty, meaning "let the OS pick" — acceptable on a
-     * single-homed host and a coin-flip on anything else, which is why the admin page pushes
-     * towards naming one.
+     * Resolves the configured interface by name or by any address on it; null when the spec is empty,
+     * meaning the OS chooses.
      *
-     * @throws SocketException if the spec names something that does not exist or cannot carry
-     *                         multicast — failing loudly beats silently listening on the wrong NIC
+     * @throws SocketException if the spec matches nothing, or an interface that cannot carry multicast
      */
     static NetworkInterface resolveInterface(String spec) throws SocketException {
         if (spec == null || spec.isBlank()) return null;
@@ -309,11 +292,7 @@ public class MulticastTransport {
         return netIf;
     }
 
-    /**
-     * Names of the multicast-capable interfaces, for error messages and the admin page's picker.
-     * Inside a container this list is the quickest way to see that Openfire is on a bridge network
-     * with no path to the mesh.
-     */
+    /** The multicast-capable interfaces and their IPv4 addresses, for error messages and the admin page. */
     public static List<String> available() {
         List<String> names = new ArrayList<>();
         try {

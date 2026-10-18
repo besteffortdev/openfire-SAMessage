@@ -207,10 +207,8 @@ class BridgeLogicTest {
             List<String> departed = new ArrayList<>();
             registry.addListener(new RecordingListener(new ArrayList<>(), new ArrayList<>(), departed));
 
-            // A stale time BEFORE the start time carries no usable interval, so with no grace the
-            // contact is valid only for the moment it arrived. The absolute timestamp is
-            // deliberately not what decides this — expiry is measured against our own clock, so
-            // real time has to pass before the sweep can evict.
+            // A stale time before the start time gives no interval, so with no grace the contact
+            // expires as soon as our own clock moves on; the absolute timestamp decides nothing.
             registry.observe(beacon("ANDROID-3", "CHARLIE", "Red", "2020-01-01T00:00:00.000Z"));
             assertEquals(1, registry.size());
 
@@ -245,6 +243,59 @@ class BridgeLogicTest {
 
             assertEquals(List.of("ANDROID-5"), updated);
             assertEquals(1, registry.size(), "a rename is the same contact, not a new one");
+        }
+
+        @Test
+        @DisplayName("reports a rename heard in chat as well as one heard in a beacon")
+        void reportsRenameFromChat() throws Exception {
+            MeshContactRegistry registry = new MeshContactRegistry();
+            List<String> updated = new ArrayList<>();
+            registry.addListener(new RecordingListener(new ArrayList<>(), updated, new ArrayList<>()));
+
+            registry.observe(beacon("ANDROID-8", "HOTEL", "Cyan", "2099-01-01T00:00:00.000Z"));
+            registry.touch("ANDROID-8", "HOTEL-2");
+
+            assertEquals(List.of("ANDROID-8"), updated);
+            assertEquals("HOTEL-2", registry.get("ANDROID-8").displayName());
+        }
+
+        @Test
+        @DisplayName("a failing listener does not keep the others from hearing about a contact")
+        void listenerFailureIsContained() throws Exception {
+            MeshContactRegistry registry = new MeshContactRegistry();
+            registry.setGraceSeconds(0);
+            registry.addListener(new FailingListener());
+            List<String> appeared = new ArrayList<>();
+            List<String> updated = new ArrayList<>();
+            List<String> expired = new ArrayList<>();
+            registry.addListener(new RecordingListener(appeared, updated, expired));
+
+            registry.observe(beacon("ANDROID-9", "INDIA", "Cyan", "2020-01-01T00:00:00.000Z"));
+            registry.observe(beacon("ANDROID-9", "INDIA-2", "Cyan", "2020-01-01T00:00:00.000Z"));
+            Thread.sleep(10);
+            registry.sweep();
+
+            assertEquals(List.of("ANDROID-9"), appeared);
+            assertEquals(List.of("ANDROID-9"), updated);
+            assertEquals(List.of("ANDROID-9"), expired);
+        }
+
+        private static final class FailingListener implements MeshContactRegistry.Listener {
+
+            @Override
+            public void onContactAppeared(MeshContact contact) {
+                throw new IllegalStateException("listener defect");
+            }
+
+            @Override
+            public void onContactUpdated(MeshContact contact, String previousCallsign, String previousTeam) {
+                throw new IllegalStateException("listener defect");
+            }
+
+            @Override
+            public void onContactExpired(MeshContact contact) {
+                throw new IllegalStateException("listener defect");
+            }
         }
 
         @Test

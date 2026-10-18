@@ -20,12 +20,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * One-to-one chat between an XMPP user and a mesh operator.
- *
- * <p>Everything covered here decides <em>where a message goes</em>, and every way of getting it
- * wrong delivers the message somewhere rather than failing: an address matched loosely reaches the
- * wrong operator, a UID that does not reverse silently drops a reply, and a directed GeoChat that
- * is missing its addressing is a private message displayed on every client on the segment.</p>
+ * Where a one-to-one message goes. Every mistake here delivers a message to the wrong place rather
+ * than failing: the wrong operator, a dropped reply, or a private message shown to the whole segment.
  */
 class DirectMessageTest {
 

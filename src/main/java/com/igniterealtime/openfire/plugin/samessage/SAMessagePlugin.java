@@ -8,12 +8,8 @@ import org.slf4j.LoggerFactory;
 import java.io.File;
 
 /**
- * Openfire plugin entry point for the ATAK GeoChat bridge.
- *
- * <p>Openfire calls {@link #initializePlugin} when the JAR is loaded or hot-reloaded and
- * {@link #destroyPlugin} when it is unloaded. All real work is delegated to
- * {@link SAMessageManager}; this class exists to own its lifecycle and to expose it to the admin
- * console pages.</p>
+ * Openfire entry point for the ATAK GeoChat bridge. Starts and stops the {@link SAMessageManager}
+ * and exposes it to the admin console pages.
  */
 public class SAMessagePlugin implements Plugin {
 
@@ -23,21 +19,38 @@ public class SAMessagePlugin implements Plugin {
 
     private SAMessageManager manager;
 
-    /** Accessible from the admin console pages: {@code SAMessagePlugin.getInstance().getManager()}. */
+    /** The loaded plugin, for the admin console pages; null while it is not loaded. */
     public static SAMessagePlugin getInstance() {
         return instance;
     }
 
+    /**
+     * Starts the bridge. If that fails, whatever it had registered is withdrawn and the plugin stays
+     * loaded without it: Openfire registers a plugin's admin pages only once this method returns.
+     */
     @Override
     public void initializePlugin(PluginManager pluginManager, File pluginDirectory) {
         instance = this;
-        manager = new SAMessageManager();
+        SAMessageManager starting = new SAMessageManager();
         try {
-            manager.start();
-        } catch (Exception e) {
-            // A bridge that cannot start must not take the plugin — and with it the admin pages
-            // needed to fix the configuration — down with it.
+            starting.start();
+            manager = starting;
+        } catch (RuntimeException e) {
+            rollBack(starting, e);
             Log.error("SAMessage bridge failed to start; plugin is loaded but inactive", e);
+        } catch (Error e) {
+            rollBack(starting, e);
+            instance = null;
+            throw e;
+        }
+    }
+
+    /** Stops what a failed start had registered; a failure while doing so is attached to the original. */
+    private static void rollBack(SAMessageManager starting, Throwable cause) {
+        try {
+            starting.stop();
+        } catch (RuntimeException | Error cleanup) {
+            cause.addSuppressed(cleanup);
         }
     }
 
@@ -46,7 +59,7 @@ public class SAMessagePlugin implements Plugin {
         if (manager != null) {
             try {
                 manager.stop();
-            } catch (Exception e) {
+            } catch (RuntimeException e) {
                 Log.warn("SAMessage bridge did not shut down cleanly", e);
             }
             manager = null;
@@ -54,6 +67,7 @@ public class SAMessagePlugin implements Plugin {
         instance = null;
     }
 
+    /** The running bridge, or null when it failed to start. */
     public SAMessageManager getManager() {
         return manager;
     }

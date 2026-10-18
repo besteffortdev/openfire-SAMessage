@@ -15,14 +15,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
- * Framing of CoT arriving over a TCP connection — the transport an ATAK client uses to answer a
- * one-to-one message.
- *
- * <p>Everything here parses bytes written by someone else on a shared segment, and the failure modes
- * are not exceptions. A frame boundary read one byte short desynchronises the stream so every
- * subsequent message is garbage; a length varint taken at face value is an allocation of whatever
- * size a peer asks for; an XML document terminated on the wrong tag silently truncates a message.
- * So each case below is written to fail if the boundary moves, not merely if parsing throws.</p>
+ * Framing of CoT arriving over TCP, how an ATAK client answers a one-to-one message. Each case
+ * fails if a frame boundary moves, not merely if parsing throws.
  */
 class TakStreamFrameTest {
 
@@ -104,12 +98,8 @@ class TakStreamFrameTest {
         @Test
         @DisplayName("a mesh frame sent down a socket is decoded")
         void meshOverTcp() throws Exception {
-            // The case that broke one-to-one replies in 0.2.2. WinTAK answers a private message by
-            // opening a TCP connection and writing the same bytes it would have broadcast — mesh
-            // framing, 0xbf <version> 0xbf <payload> — not the stream layout a TAK server uses.
-            // Read as a stream frame, the version byte 0x01 is taken for a length of one, and the
-            // decoder is handed a single 0xbf: "protobuf: truncated varint", which is exactly what
-            // the live server logged for every reply an operator sent.
+            // WinTAK replies over TCP with mesh framing, not stream framing. Read as a stream, the
+            // version byte becomes a length of one; this broke every reply in 0.2.2.
             TakFrame.Decoded frame = TakFrame.readStream(stream(meshFramed("reply from the field")));
             assertNotNull(frame);
             assertEquals(TakFrame.VERSION_PROTOBUF, frame.version());

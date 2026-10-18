@@ -13,20 +13,8 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
 /**
- * The single {@link MUCEventListener} registration, doing three unrelated jobs — Openfire
- * dispatches every event to every registered listener regardless, so splitting these into separate
- * objects would buy nothing.
- *
- * <ul>
- *   <li>{@link #messageReceived} is the XMPP→mesh trigger: a message posted in a bridged room goes
- *       out over the radio.</li>
- *   <li>{@link #occupantJoined} re-syncs the mesh roster into the room, catching contacts whose
- *       join was refused earlier.</li>
- *   <li>{@link #occupantLeft} lets a deserted non-persistent room die instead of being held open
- *       by mesh occupants.</li>
- *   <li>{@link #roomCreated} applies the admin's default rules, so a room created by naming
- *       convention comes up already bridged.</li>
- * </ul>
+ * The plugin's MUC event listener: relays room messages onto the mesh, keeps mesh occupants in step
+ * with real ones, applies the room defaults to new rooms and drops the binding of a destroyed room.
  */
 public class MucEventBridge implements MUCEventListener {
 
@@ -50,21 +38,15 @@ public class MucEventBridge implements MUCEventListener {
     }
 
     /**
-     * Runs a room-roster change away from the thread that reported the event.
-     *
-     * <p>Openfire fires these listeners from inside the MUC service, on the thread that is
-     * processing the stanza and holding the room's lock. Joining or withdrawing mesh occupants
-     * means routing stanzas back into that same service, so doing it inline would re-enter MUC from
-     * within its own callback and make a real user's join wait on presence being broadcast for
-     * every mesh contact in the room. The room lock is reentrant, so this is a latency and
-     * clarity fix rather than a deadlock fix — but it is not a good place to rely on that.</p>
+     * Runs room-roster work on the plugin's own thread. These events fire inside the MUC service,
+     * and joining or withdrawing mesh occupants routes stanzas back into it.
      */
     private void later(String what, Runnable work) {
         try {
             offThread.execute(() -> {
                 try {
                     work.run();
-                } catch (Exception e) {
+                } catch (RuntimeException e) {
                     Log.warn("could not {}", what, e);
                 }
             });
@@ -74,14 +56,12 @@ public class MucEventBridge implements MUCEventListener {
         }
     }
 
+    /** Relays a message posted in a bridged room onto the mesh. */
     @Override
     public void messageReceived(JID roomJID, JID user, String nickname, Message message) {
         if (roomJID == null || message == null) return;
 
-        // THE loop guard on the XMPP side. Mesh contacts are real occupants now, so GeoChat the
-        // bridge injects comes back through this listener exactly like any other room message —
-        // and relaying it would transmit every received message straight back onto the mesh, where
-        // the sender's own client would show it echoed under its own callsign.
+        // The XMPP-side loop guard: GeoChat the bridge injected comes back through here like any message.
         if (injector.isMeshJid(user)) return;
 
         String body = message.getBody();
@@ -93,13 +73,13 @@ public class MucEventBridge implements MUCEventListener {
 
         try {
             egress.send(roomJid, nickname, user, body);
-        } catch (Exception e) {
-            // A transmit failure must never propagate back into Openfire's MUC delivery path —
-            // the message has already been delivered to the room's XMPP occupants.
+        } catch (RuntimeException e) {
+            // The room has already delivered the message; a transmit failure must not reach MUC.
             Log.warn("failed to relay a message from {} in {} onto the mesh", nickname, roomJid, e);
         }
     }
 
+    /** Re-syncs the room's mesh occupants, giving a contact whose earlier join was refused another try. */
     @Override
     public void occupantJoined(JID roomJID, JID user, String nickname) {
         if (roomJID == null || injector.isMeshJid(user)) return;    // our own joins, re-entrantly
@@ -107,10 +87,7 @@ public class MucEventBridge implements MUCEventListener {
         later("sync the mesh roster into " + roomJid, () -> presence.syncRoom(roomJid));
     }
 
-    /**
-     * Mesh contacts never leave on their own, so a non-persistent room they are in would outlive
-     * everyone who could see it. When the last real occupant goes, so do they.
-     */
+    /** Withdraws the mesh occupants once the last real one leaves, so a temporary room can close. */
     @Override
     public void occupantLeft(JID roomJID, JID user, String nickname) {
         if (roomJID == null || injector.isMeshJid(user)) return;    // our own leaves, re-entrantly
@@ -119,29 +96,28 @@ public class MucEventBridge implements MUCEventListener {
             () -> injector.releaseIfDeserted(roomJid));
     }
 
+    /** Bridges a new room whose name matches a default rule. */
     @Override
     public void roomCreated(long timestamp, JID roomJID) {
         if (roomJID == null || roomJID.getNode() == null) return;
         try {
             defaults.applyTo(roomJID.toBareJID());
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             Log.warn("could not apply bridge defaults to {}", roomJID, e);
         }
     }
 
+    /** Drops the binding, so a new room of the same name is not bridged without anyone choosing to. */
     @Override
     public void roomDestroyed(long timestamp, JID roomJID) {
         if (roomJID == null) return;
-        // Leaving the binding behind would resurrect itself the moment a room of the same name is
-        // recreated, silently bridging a room nobody configured.
         try {
             bindings.remove(roomJID.toBareJID());
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             Log.warn("could not remove the binding for destroyed room {}", roomJID, e);
         }
     }
 
-    // ── no-ops ──────────────────────────────────────────────────────────────────
     @Override public void roomClearChatHistory(long timestamp, JID roomJID) { }
     @Override public void occupantNickKicked(JID roomJID, String nickname) { }
     @Override public void nicknameChanged(JID roomJID, JID user, String oldNickname, String newNickname) { }
