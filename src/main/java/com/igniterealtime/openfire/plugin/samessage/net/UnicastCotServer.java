@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.BufferedInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.Inet4Address;
@@ -64,13 +65,30 @@ public class UnicastCotServer {
     private static final int MAX_CONNECTIONS = 32;
 
     /**
+     * Concurrent connections accepted from any one address. Without it the global cap was a single
+     * shared pool: one host opening 32 connections and trickling a byte into each held every slot,
+     * and every operator's reply was refused. An ATAK client uses one connection at a time, so four
+     * leaves room for a reconnect overlapping a connection the server has not yet reaped.
+     */
+    static final int MAX_CONNECTIONS_PER_SOURCE = 4;
+
+    /**
      * How long a connection may sit idle before it is closed. ATAK opens a connection, sends, and
      * usually leaves it open; without a timeout a client that goes off the air silently holds a
      * thread until the plugin stops.
      */
     private static final int IDLE_TIMEOUT_MILLIS = 120_000;
 
+    /**
+     * How long one frame may take to arrive, from its first byte to its last. The idle timeout alone
+     * could not end a slow drip: it restarts on every byte, so a byte a minute held a connection —
+     * and its thread — forever. A real reply is a kilobyte or so, which even a slow radio link
+     * delivers in a few seconds.
+     */
+    static final int FRAME_DEADLINE_MILLIS = 30_000;
+
     private final CotListener listener;
+    private final int frameDeadlineMillis;
 
     private volatile ServerSocket server;
     private volatile Thread acceptor;
@@ -90,7 +108,13 @@ public class UnicastCotServer {
     private final AtomicLong decodeFailures = new AtomicLong();
 
     public UnicastCotServer(CotListener listener) {
+        this(listener, FRAME_DEADLINE_MILLIS);
+    }
+
+    /** With a shorter frame deadline, so a test can watch it fire without waiting half a minute. */
+    UnicastCotServer(CotListener listener, int frameDeadlineMillis) {
         this.listener = listener;
+        this.frameDeadlineMillis = frameDeadlineMillis;
     }
 
     /**
@@ -170,6 +194,16 @@ public class UnicastCotServer {
                 closeQuietly(client);
                 continue;
             }
+            if (openFrom(client.getInetAddress()) >= MAX_CONNECTIONS_PER_SOURCE) {
+                // Debug, not warn: this is the cap working as intended against one misbehaving
+                // host, which can retry far faster than anyone should read a log. The refused
+                // counter on the admin page is where it shows.
+                rejected.incrementAndGet();
+                Log.debug("refusing a CoT connection from {}: it already has {} open",
+                    client.getInetAddress(), MAX_CONNECTIONS_PER_SOURCE);
+                closeQuietly(client);
+                continue;
+            }
 
             clients.add(client);
             if (!running) {                                      // stop() swept before the add
@@ -193,16 +227,36 @@ public class UnicastCotServer {
         }
     }
 
-    /** Reads frames from one connection until it ends, is idle too long, or sends nonsense. */
+    /** Connections currently open from one address. The set is at most 32 long, so a scan is fine. */
+    private int openFrom(InetAddress source) {
+        int count = 0;
+        for (Socket s : clients) {
+            if (source.equals(s.getInetAddress())) count++;
+        }
+        return count;
+    }
+
+    /**
+     * Reads frames from one connection until it ends, is idle too long, takes too long over one
+     * frame, or sends nonsense.
+     */
     private void serve(Socket client) {
         InetAddress source = client.getInetAddress();
         Log.debug("CoT connection from {}", source);
         try (Socket socket = client) {
-            socket.setSoTimeout(IDLE_TIMEOUT_MILLIS);
             socket.setTcpNoDelay(true);
-            InputStream in = new BufferedInputStream(socket.getInputStream());
+            FrameDeadline deadline = new FrameDeadline(socket);
+            InputStream in = new BufferedInputStream(deadline);
 
             while (running) {
+                // Between frames the connection may sit quiet for the idle timeout: ATAK leaves it
+                // open after sending. The deadline starts with the first byte of the next frame.
+                deadline.disarm();
+                in.mark(1);
+                if (in.read() < 0) return;                      // peer closed cleanly
+                in.reset();
+                deadline.arm(frameDeadlineMillis);
+
                 TakFrame.Decoded frame;
                 try {
                     frame = TakFrame.readStream(in);
@@ -213,6 +267,12 @@ public class UnicastCotServer {
                     decodeFailures.incrementAndGet();
                     Log.debug("undecodable CoT from {}, closing the connection: {}", source, e.getMessage());
                     return;
+                } catch (RuntimeException | StackOverflowError e) {
+                    // A codec defect, handled as the multicast receive loop handles it: drop the
+                    // input rather than let the failure end the thread with nothing recorded.
+                    decodeFailures.incrementAndGet();
+                    Log.warn("the decoder failed on CoT from {}; closing the connection", source, e);
+                    return;
                 }
                 if (frame == null) return;                       // peer closed cleanly
                 if (!running) return;                            // read just as stop() closed it
@@ -221,7 +281,7 @@ public class UnicastCotServer {
                 dispatch(frame, source);
             }
         } catch (SocketTimeoutException e) {
-            Log.debug("closing an idle CoT connection from {}", source);
+            Log.debug("closing the CoT connection from {}: {}", source, e.getMessage());
         } catch (SocketException e) {
             Log.debug("CoT connection from {} reset: {}", source, e.getMessage());
         } catch (IOException e) {
@@ -317,6 +377,58 @@ public class UnicastCotServer {
             return InetAddress.getLocalHost().getHostAddress();
         } catch (IOException e) {
             return "0.0.0.0";
+        }
+    }
+
+    /**
+     * The socket's input with a per-frame deadline on top of the idle timeout.
+     *
+     * <p>Sits beneath the {@link BufferedInputStream}, where every read really is a socket read,
+     * and before each one sets the socket timeout to whatever is left of the deadline. That turns
+     * "this frame took too long" into the same {@link SocketTimeoutException} an idle connection
+     * already produces, so there is one way a connection times out rather than two, and no extra
+     * thread watching the clock.</p>
+     */
+    private static final class FrameDeadline extends FilterInputStream {
+        private final Socket socket;
+        /** When the current frame must be complete, in {@code nanoTime}; 0 between frames. */
+        private long deadlineNanos;
+
+        FrameDeadline(Socket socket) throws IOException {
+            super(socket.getInputStream());
+            this.socket = socket;
+        }
+
+        void arm(int millis) {
+            deadlineNanos = System.nanoTime() + millis * 1_000_000L;
+        }
+
+        void disarm() {
+            deadlineNanos = 0;
+        }
+
+        @Override
+        public int read() throws IOException {
+            applyTimeout();
+            return super.read();
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            applyTimeout();
+            return super.read(b, off, len);
+        }
+
+        private void applyTimeout() throws IOException {
+            if (deadlineNanos == 0) {
+                socket.setSoTimeout(IDLE_TIMEOUT_MILLIS);
+                return;
+            }
+            long remainingMillis = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+            if (remainingMillis <= 0) {
+                throw new SocketTimeoutException("a frame was still incomplete after its deadline");
+            }
+            socket.setSoTimeout((int) Math.min(remainingMillis, IDLE_TIMEOUT_MILLIS));
         }
     }
 

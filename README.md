@@ -92,7 +92,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 
 ```bash
 mvn package             # → target/samessage.jar (the Openfire plugin archive, ~180 KB)
-mvn test                # 150 tests, no server required
+mvn test                # 172 tests, no server required
 mvn -o clean package    # must also pass: offline builds are a supported path
 ```
 
@@ -399,7 +399,9 @@ a glance:
 | **Every outward path is opt-in** | `rosterSharing`, `directMessages` and `meshPresence` are independently off by default — contact lists, private chat, and beaconing users onto the air are three separate decisions. |
 | **Rooms are opt-in, per room** | Mesh traffic only reaches a room an admin bound, in the direction they chose. |
 | **Bounded outbound** | A global rate limit plus an optional per-room one; excess is dropped rather than queued, so a busy room cannot monopolise the link. |
-| **Unicast port is not wildcard-bound** | It binds the mesh interface's address only, so a CoT ingestion port is never exposed on the management network. 32 concurrent connections, 120 s idle timeout, and a connection is dropped on the first undecodable frame. |
+| **Unicast port is not wildcard-bound** | It binds the mesh interface's address only, so the TCP ingestion port is not exposed on the management network. 32 concurrent connections and at most 4 from any one address, 120 s idle timeout between frames, 30 s to deliver a frame once it has started, and a connection is dropped on the first undecodable frame. |
+| **Bounded parsing** | CoT XML — whole datagrams and protobuf's `xmlDetail` alike — is refused past 64 levels of nesting, and a decoder fault drops the datagram instead of ending the receive thread. Before 0.3.3, one deeply nested datagram stopped the bridge hearing that group until the plugin was reloaded. |
+| **Bounded contact tracking** | At most 500 mesh contacts and 1,000 protocol peers are tracked; past that, newcomers are refused rather than established contacts evicted. One beacon keeps a contact alive for at most an hour plus the grace period, however far out its stale time is. |
 | **Bounded announcements** | At most 200 users announced, only while actually in a conversation, each expiring on its own TTL. The account directory is never beaconed. |
 | **Loop prevention** | Own-UID prefix, `<_flow-tags_>` marker, and recently-seen UID suppression — any one of which stops an echo. |
 | **Nothing written to LDAP/AD** | The plugin's own group holds the contacts; LDAP groups are named only as the *audience*. The group provider is left exactly as configured. |
@@ -537,7 +539,7 @@ src/main/resources/
   readme.html                            in-console usage documentation
   samessage_i18n.properties              property descriptions (PropertyBundleTest enforces them)
 src/main/webapp/                         three admin console JSPs
-src/test/java/                           162 tests, no server required
+src/test/java/                           172 tests, no server required
 docs/
   java-code-standards.md                 the standard this repo is reviewed against
 ```
@@ -576,6 +578,10 @@ Open items:
 2. **Contact lists on an LDAP-backed server** need `HybridGroupProvider` chained in before the
    plugin's group can be created; until then the settings page reports it rather than failing
    silently. See [With LDAP or Active Directory](#with-ldap-or-active-directory).
+3. **The multicast ports are bound to the wildcard address.** UDP 6969 and 17012 accept unicast
+   datagrams arriving on *any* interface, not only the mesh one, so firewall them to the mesh
+   interface on a multi-homed host. Unlike TCP 4242, they cannot simply be bound to one address
+   without losing multicast reception on some stacks.
 
 The codec preserves unknown detail XML verbatim rather than dropping it, so version drift between
 ATAK builds degrades gracefully rather than losing data.

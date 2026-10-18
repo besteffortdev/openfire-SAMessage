@@ -76,6 +76,14 @@ public class GeoChatIngress {
         // Hearing from someone is proof they are on the air, even if their position beacon has
         // not arrived yet — on a lossy link chat may be the first thing we get from a contact.
         MeshContact contact = contacts.touch(message.senderUid, message.senderCallsign);
+        if (contact == null && contacts.isAtCapacity()) {
+            // Refused as a new contact, so refused as a speaker too. Relaying it would join the
+            // sender to the room anyway, as an occupant with no contact behind it — one that no
+            // expiry ever removes, which is exactly the unbounded growth the cap exists to stop.
+            Log.debug("dropping a message from {}: the mesh contact limit is reached",
+                LogSafe.text(message.senderCallsign));
+            return false;
+        }
 
         // A message naming one of our users is a private conversation, and is answered here rather
         // than falling through. Deliberately ahead of the room lookup: an operator's reply carries

@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -99,5 +100,46 @@ class MeshContactExpiryTest {
             assertTrue(contact.expiresAt <= now + 30_000L + 1_000L,
                 "must not outlive the grace period when the event carries no usable interval");
         }
+    }
+
+    @Test
+    void senderCannotAskToBeRememberedForever() {
+        MeshContactRegistry registry = new MeshContactRegistry();
+        registry.setGraceSeconds(60);
+
+        // A stale time a century out: the interval is the sender's to choose, and was uncapped.
+        long now = System.currentTimeMillis();
+        MeshContact contact = registry.observe(beacon(now, now + 100L * 365 * 24 * 60 * 60 * 1000));
+
+        assertNotNull(contact);
+        assertTrue(contact.expiresAt <= now + MeshContactRegistry.MAX_STALE_INTERVAL_MILLIS + 60_000L + 1_000L,
+            "one beacon must not keep a contact alive past the stale cap plus grace, got "
+                + (contact.expiresAt - now) + "ms");
+    }
+
+    @Test
+    void floodOfInventedContactsIsCapped() throws InterruptedException {
+        MeshContactRegistry registry = new MeshContactRegistry();
+        registry.setGraceSeconds(0);
+        long now = System.currentTimeMillis();
+
+        for (int i = 0; i < MeshContactRegistry.MAX_CONTACTS + 100; i++) {
+            CotEvent fake = beacon(now, now);
+            fake.uid = "FAKE-" + i;
+            registry.observe(fake);
+        }
+        assertEquals(MeshContactRegistry.MAX_CONTACTS, registry.size());
+        assertTrue(registry.isAtCapacity());
+        assertNull(registry.touch("CHATTY-NEWCOMER", "NEW"), "chat must not bypass the cap");
+
+        // A contact already tracked keeps updating; only newcomers are refused.
+        assertNotNull(registry.touch("FAKE-0", "RENAMED"));
+        assertEquals("RENAMED", registry.get("FAKE-0").callsign);
+
+        // Once the flood expires, the registry accepts contacts again.
+        Thread.sleep(5);
+        registry.sweep();
+        assertFalse(registry.isAtCapacity());
+        assertNotNull(registry.observe(beacon(now, now + BEACON_INTERVAL_MILLIS)));
     }
 }

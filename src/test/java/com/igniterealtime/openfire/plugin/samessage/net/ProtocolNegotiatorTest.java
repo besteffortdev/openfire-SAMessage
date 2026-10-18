@@ -135,6 +135,24 @@ class ProtocolNegotiatorTest {
         assertTrue(ours.supports(TakFrame.VERSION_PROTOBUF));
     }
 
+    @Test
+    @DisplayName("stops growing its peer table at the cap under a flood of invented UIDs")
+    void peerTableIsBounded() throws Exception {
+        ProtocolNegotiator n = negotiator();
+        n.observe(announcement("ANDROID-1", 1, 1));
+
+        // Every SA beacon with a fresh UID counts as a peer; a flood used to grow the table for
+        // the whole timeout window.
+        for (int i = 0; i < ProtocolNegotiator.MAX_PEERS + 100; i++) {
+            n.observe(announcement("FLOOD-" + i, 1, 1));
+        }
+        assertEquals(ProtocolNegotiator.MAX_PEERS, n.peerCount());
+
+        // A peer already known is still refreshed when the table is full.
+        n.observe(announcement("ANDROID-1", 0, 0));
+        assertTrue(n.peerVersions().containsKey("ANDROID-1"));
+    }
+
     private static CotEvent saEvent(String uid) throws Exception {
         return CotXml.parse("""
             <event version="2.0" uid="%s" type="a-f-G-U-C" how="h-e"

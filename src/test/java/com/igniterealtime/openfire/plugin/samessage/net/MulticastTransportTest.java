@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.SocketException;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -130,6 +131,25 @@ class MulticastTransportTest {
 
         assertTrue(received.await(5, TimeUnit.SECONDS), "receive thread stopped after bad input");
         assertTrue(transport.stats(MulticastTransport.Channel.SA).decodeFailures() >= 1);
+    }
+
+    @Test
+    @DisplayName("survives a datagram nested deep enough to overflow the stack")
+    void survivesDeepNesting() throws Exception {
+        // The 0.3.2 attack, end to end: this one datagram killed the chat receive thread for good,
+        // and every later message on the group was silently ignored.
+        CountDownLatch received = new CountDownLatch(1);
+        transport = new MulticastTransport((channel, frame, source) -> received.countDown());
+        startOrSkip(transport, true);
+
+        String bomb = "<event version='2.0' uid='x' type='b-t-f'><detail>"
+            + "<a>".repeat(9_000) + "</a>".repeat(9_000) + "</detail></event>";
+        assertTrue(transport.send(MulticastTransport.Channel.CHAT, bomb.getBytes(StandardCharsets.UTF_8)));
+        transport.send(MulticastTransport.Channel.CHAT, TakFrame.encodeMesh(TakMessage.of(
+            new com.igniterealtime.openfire.plugin.samessage.cot.TakControl(1, 1, "PEER"))));
+
+        assertTrue(received.await(5, TimeUnit.SECONDS), "the receive thread died on the nested datagram");
+        assertTrue(transport.stats(MulticastTransport.Channel.CHAT).decodeFailures() >= 1);
     }
 
     @Test

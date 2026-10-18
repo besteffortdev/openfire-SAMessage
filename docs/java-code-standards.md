@@ -138,8 +138,33 @@ where a broad catch belongs. A mechanical sweep here would be a regression.
 | **MSC02-J** Generate strong random numbers | **N/A** — no randomness in the plugin; contact identity is SHA-256 of a stable input, not random. No `Math.random()` anywhere. |
 | **MSC03-J** Never hard-code sensitive information | **PASS** |
 | **OWASP** Validate at the boundary; secure defaults; fail closed | **PASS**, and unusually strong — the master switch and all three outward paths (`rosterSharing`, `directMessages`, `meshPresence`) ship **off** independently, rooms are opt-in per room and per direction, and the unicast listener binds the mesh interface address rather than the wildcard. See [README § Security](../README.md#security). |
-| **Resource exhaustion from the wire** | **PASS** — `ProtoWire` rejects an over-long length prefix as a `CotParseException` rather than allocating on it; the unicast listener caps concurrent connections at 32, times out at 120 s, and drops a connection on the first undecodable frame; announced contacts are capped at 200. |
+| **Resource exhaustion from the wire** | **FIXED in 0.3.3** — 0.3.2 bounded allocation but not recursion, tracked state, or time. `ProtoWire` rejects an over-long length prefix rather than allocating on it; CoT XML is refused past 64 levels of nesting; mesh contacts (500), protocol peers (1,000) and announced contacts (200) are capped, and a beacon's stale interval is capped at an hour; the unicast listener allows 32 connections, 4 per source, 120 s idle between frames and 30 s per frame. See below. |
 | **XSS (admin UI)** | **PASS, with a standing caveat.** The mesh-contacts table in `samessage-settings.jsp` renders callsign, team, role and UID — the same untrusted strings as the log-forging finding — through `StringUtils.escapeHTMLTags`. Verified by execution against Openfire 5.0.5: it escapes `<` and `>` only, which **is** sufficient for the `<td>` text context it is used in. The caveat is that it is *not* sufficient in an attribute context, where an unescaped `"` breaks out — see the action list. |
+
+#### Resource exhaustion: three things one sender could exhaust (0.3.3)
+
+Found by attacking the listeners rather than by reading the rules, and the first was confirmed by
+doing exactly that against the built plugin:
+
+- **The stack.** A 63 KB datagram of 9,000 nested elements parsed fine, then overflowed dom4j's
+  recursive `createCopy`. `StackOverflowError` is not an `Exception`, so it passed both catches in
+  `MulticastTransport.receiveLoop` and **killed the receive thread for good**: one packet, and the
+  bridge never heard that group again until the plugin was reloaded, while the status page still
+  said it was listening. Fixed at the cause — a SAX filter in `CotXml.reader()` refuses depth past
+  64 — and at the barrier: `receiveLoop` now catches `RuntimeException | StackOverflowError` from
+  the decoder, so the next codec defect costs one datagram, not the listener. The overflow is caught
+  by name because it leaves the thread sound; `Throwable` would also swallow `OutOfMemoryError`.
+- **Tracked state.** `MeshContactRegistry` had no size bound, and a contact's lifetime was the
+  sender's `stale − start`, uncapped. Random UIDs with a century-long stale time became permanent
+  room occupants and roster entries. Now 500 contacts and one hour per beacon; when full, newcomers
+  are refused rather than real operators evicted, and `GeoChatIngress` drops a refused sender's
+  message too — relaying it would join them to the room anyway, as an occupant no expiry removes.
+  `ProtocolNegotiator`'s peer table had the same shape and is capped at 1,000.
+- **Time.** TCP 4242's 32 slots were one shared pool and the 120 s idle timeout restarted on every
+  byte, so one host trickling a byte a minute into 32 connections refused every operator's reply.
+  Now 4 connections per source, and a 30 s deadline from a frame's first byte to its last,
+  implemented as a socket timeout recomputed before each read so there is still exactly one way a
+  connection times out.
 
 #### IDS03-J: mesh-supplied text reached the log verbatim
 
@@ -243,7 +268,7 @@ These are not style. Each has a specific, checkable code consequence.
 | **ACM 1.2 — Avoid harm** | Security controls fail closed, not open. | **PASS** — everything outward ships off; a decode failure drops the datagram rather than passing it on. |
 | **ACM 1.3 — Be honest and trustworthy** | The UI must never claim something the code did not do. | **PASS** — the settings page reports the `HybridGroupProvider` prerequisite rather than failing silently. |
 | **ACM 1.6 — Respect privacy** | Do not log message bodies or user content. | **GAP, small but real** — `GeoChatIngress` logs a sender and chatroom but not the body, which is right. But this plugin *beacons XMPP users onto a public radio segment* when `meshPresence` is on. That is the privacy question here, and it is addressed by design (opt-in, only while in conversation, TTL-expiring, account directory never beaconed) rather than by a log rule. Worth re-reading whenever that path changes. |
-| **ACM 2.5 / SE 3.10 — Adequate testing** | Automated tests proportionate to risk. | **PASS — and this is where the two repos differ most.** 162 tests across 15 classes, covering the codec round trip, framing, nickname derivation, contact expiry, protocol negotiation and now log forging. The sister plugin's largest gap is this repo's strongest area; refactors here can be verified by running them, not by diffing constant pools. |
+| **ACM 2.5 / SE 3.10 — Adequate testing** | Automated tests proportionate to risk. | **PASS — and this is where the two repos differ most.** 172 tests across 15 classes, covering the codec round trip, framing, nickname derivation, contact expiry, protocol negotiation and now log forging. The sister plugin's largest gap is this repo's strongest area; refactors here can be verified by running them, not by diffing constant pools. |
 | **SE 3.11 — Document known limitations** | Document what does *not* work. | **PASS** — README § Status lists the two open items, including one explicitly "not confirmed against how ATAK parses the field". |
 | **SE 6.07 / 8.02 — Be accurate about your software** | Release notes state what was verified and what was not. | **PASS** — "confirmed against real ATAK/WinTAK clients" is scoped to the paths actually tested. |
 
@@ -272,9 +297,16 @@ defect — but items 1 and 2 were closer to defects than the audit expected.
 6. ~~Stop the multicast endpoint list racing a settings save~~ (EJ Item 78) — see section C.
 7. ~~Close accepted unicast connections on stop~~ — see section C.
 
+**Done in 0.3.3:**
+
+8. ~~Bound recursion, tracked state and time against a hostile sender~~ — see "Resource
+   exhaustion" in section B. `CotCodecTest`, `MulticastTransportTest.survivesDeepNesting`,
+   `MeshContactExpiryTest`, `ProtocolNegotiatorTest.peerTableIsBounded` and three new
+   `UnicastCotServerTest` cases are each written as the attack.
+
 **Remaining, in order:**
 
-8. **Keep untrusted values out of attribute contexts in the JSPs** (XSS). Today every mesh-supplied
+9. **Keep untrusted values out of attribute contexts in the JSPs** (XSS). Today every mesh-supplied
    value in `samessage-settings.jsp` lands in `<td>` element text, where `escapeHTMLTags` — which
    escapes `<` and `>` and nothing else — is enough. Moving one into an attribute (`title="…"`,
    `value="…"`, an `onclick`, or a JS string) silently stops being safe, because a `"` in a callsign
@@ -283,9 +315,9 @@ defect — but items 1 and 2 were closer to defects than the audit expected.
    `jsArg` / `cssEscape` separate for exactly this reason — that separation is the model, not a
    thing to collapse. **The rule for this repo: element text only, or switch the escaper to match
    the context.**
-9. **Consider private final lock objects** (LCK00-J) in `MeshRosterGroup` and `SAMessageManager`.
+10. **Consider private final lock objects** (LCK00-J) in `MeshRosterGroup` and `SAMessageManager`.
    Low value while both are plugin-internal singletons; revisit if either is ever exposed.
-10. **Watch S1192** as the CoT vocabulary grows. Hoist a literal when it names one concept in more
+11. **Watch S1192** as the CoT vocabulary grows. Hoist a literal when it names one concept in more
    than one file; leave it when two files mean different things by the same word.
 
 ## How 0.3.0 was verified

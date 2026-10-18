@@ -13,6 +13,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Tracks who is currently reachable on the mesh, built passively from situational-awareness
@@ -26,10 +27,34 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * than a fixed timeout, because clients choose their own beacon interval — a fixed timeout would
  * evict slow beaconers and keep dead fast ones. The interval is measured from our clock on
  * receipt, never from the sender's absolute stale timestamp; see {@link #staleIntervalOf}.</p>
+ *
+ * <h2>Bounded, because every input is invented by whoever sends it</h2>
+ * A UID and a stale interval are just fields in an unauthenticated datagram. Without limits, a
+ * flood of beacons with random UIDs and a stale time a century out became contacts that never
+ * expired — each one a room occupant and, with roster sharing on, an entry pushed to every user's
+ * contact list. Both are now capped: {@link #MAX_CONTACTS} on how many are tracked, and
+ * {@link #MAX_STALE_INTERVAL_MILLIS} on how long one beacon can keep a contact alive.
  */
 public class MeshContactRegistry {
 
     private static final Logger Log = LoggerFactory.getLogger(MeshContactRegistry.class);
+
+    /**
+     * Most contacts tracked at once. A tactical mesh is dozens of operators, a large one a few
+     * hundred; past this point the growth is a flood, not a deployment.
+     *
+     * <p>When full, <em>new</em> contacts are refused and existing ones keep updating. Evicting the
+     * oldest instead would hand a flood the power to push real operators out of the rooms; refusing
+     * costs only newcomers, and only until the flood's contacts expire.</p>
+     */
+    static final int MAX_CONTACTS = 500;
+
+    /**
+     * Longest stale interval honoured from a beacon. Well beyond any beacon rate ATAK offers, so a
+     * real contact is never cut short, while a sender asking to be remembered for years is
+     * remembered for an hour.
+     */
+    static final long MAX_STALE_INTERVAL_MILLIS = 60 * 60 * 1000L;
 
     /** Notified as contacts appear and disappear, so rooms can add and remove virtual occupants. */
     public interface Listener {
@@ -45,6 +70,9 @@ public class MeshContactRegistry {
 
     private volatile long graceMillis = 60_000L;
 
+    /** Set while new contacts are being refused, so the warning is one line rather than a flood. */
+    private final AtomicBoolean atCapacity = new AtomicBoolean();
+
     public void addListener(Listener listener) {
         listeners.add(listener);
     }
@@ -57,7 +85,7 @@ public class MeshContactRegistry {
      * Folds a situational-awareness event into the roster. Ignores anything that is not an SA
      * event or carries no usable UID.
      *
-     * @return the contact, or null if the event was not usable
+     * @return the contact, or null if the event was not usable or the registry is full
      */
     public MeshContact observe(CotEvent event) {
         if (event == null || !event.isSituationalAwareness()) return null;
@@ -75,6 +103,7 @@ public class MeshContactRegistry {
 
         MeshContact contact = contacts.compute(event.uid, (uid, existing) -> {
             if (existing == null) {
+                if (contacts.size() >= MAX_CONTACTS) return null;
                 created[0] = true;
                 existing = new MeshContact(uid);
             } else {
@@ -90,6 +119,10 @@ public class MeshContactRegistry {
             existing.lon = event.lon;
             return existing;
         });
+        if (contact == null) {
+            refused();
+            return null;
+        }
 
         if (created[0]) {
             Log.debug("mesh contact appeared: {}", contact);
@@ -121,10 +154,13 @@ public class MeshContactRegistry {
      * Note that ATAK's interval can be very short: the observed client sends
      * {@code stale = start + 3s}, matching its beacon rate, so the grace period is doing most of
      * the work in practice and should not be trimmed to nothing.</p>
+     *
+     * <p>Capped at {@link #MAX_STALE_INTERVAL_MILLIS}. Uncapped, the sender alone decided how long
+     * a contact outlived its last beacon — up to forever.</p>
      */
     private static long staleIntervalOf(CotEvent event) {
         if (event.startTime <= 0 || event.staleTime <= event.startTime) return 0L;
-        return event.staleTime - event.startTime;
+        return Math.min(event.staleTime - event.startTime, MAX_STALE_INTERVAL_MILLIS);
     }
 
     /**
@@ -132,7 +168,8 @@ public class MeshContactRegistry {
      * A GeoChat message is proof of presence, and on a quiet or lossy link it may be the only
      * evidence for a while.
      *
-     * @return the contact, created if this is the first thing heard from them
+     * @return the contact, created if this is the first thing heard from them; null for a blank
+     *         UID, or when the registry is full and this would be a new contact
      */
     public MeshContact touch(String uid, String callsign) {
         if (uid == null || uid.isBlank()) return null;
@@ -143,6 +180,7 @@ public class MeshContactRegistry {
 
         MeshContact contact = contacts.compute(uid, (key, existing) -> {
             if (existing == null) {
+                if (contacts.size() >= MAX_CONTACTS) return null;
                 created[0] = true;
                 existing = new MeshContact(key);
             } else {
@@ -156,6 +194,10 @@ public class MeshContactRegistry {
             existing.expiresAt = Math.max(existing.expiresAt, now + graceMillis);
             return existing;
         });
+        if (contact == null) {
+            refused();
+            return null;
+        }
 
         if (created[0]) {
             Log.debug("mesh contact appeared via chat: {}", contact);
@@ -181,6 +223,9 @@ public class MeshContactRegistry {
                     }
                 }
             }
+        }
+        if (contacts.size() < MAX_CONTACTS && atCapacity.compareAndSet(true, false)) {
+            Log.info("mesh contacts are below the limit of {} again; new contacts are accepted", MAX_CONTACTS);
         }
     }
 
@@ -212,6 +257,20 @@ public class MeshContactRegistry {
 
     public void clear() {
         contacts.clear();
+        atCapacity.set(false);
+    }
+
+    /** True while new contacts are being refused because {@link #MAX_CONTACTS} are tracked. */
+    public boolean isAtCapacity() {
+        return atCapacity.get();
+    }
+
+    private void refused() {
+        if (atCapacity.compareAndSet(false, true)) {
+            Log.warn("tracking {} mesh contacts, the most allowed; new contacts are ignored until "
+                + "some expire. A real mesh is rarely this large — a flood of invented UIDs looks "
+                + "exactly like this", MAX_CONTACTS);
+        }
     }
 
     private void notifyAppeared(MeshContact contact) {

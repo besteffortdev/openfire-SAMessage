@@ -78,6 +78,88 @@ class UnicastCotServerTest {
         }
     }
 
+    @Test
+    @DisplayName("refuses one host more than its share of the connection slots")
+    void capsConnectionsPerSource() throws Exception {
+        // Without a per-source cap one host could hold all 32 slots and every operator's reply
+        // was refused.
+        server = new UnicastCotServer((channel, frame, source) -> { });
+        int port = startOrSkip(server);
+
+        Socket[] held = new Socket[UnicastCotServer.MAX_CONNECTIONS_PER_SOURCE];
+        try {
+            for (int i = 0; i < held.length; i++) held[i] = new Socket(LOOPBACK, port);
+            awaitValue(held.length, () -> server.stats().openConnections());
+
+            try (Socket oneTooMany = new Socket(LOOPBACK, port)) {
+                oneTooMany.setSoTimeout(5_000);
+                assertClosedByPeer(oneTooMany.getInputStream());
+            }
+            assertEquals(held.length, server.stats().openConnections());
+            assertTrue(server.stats().refused() >= 1);
+        } finally {
+            for (Socket s : held) if (s != null) s.close();
+        }
+    }
+
+    @Test
+    @DisplayName("closes a connection that drips a frame slower than the frame deadline")
+    void enforcesFrameDeadline() throws Exception {
+        // The idle timeout restarts on every byte, so a byte at a time held a connection forever.
+        server = new UnicastCotServer((channel, frame, source) -> { }, 500);
+        int port = startOrSkip(server);
+
+        try (Socket client = new Socket(LOOPBACK, port)) {
+            client.setSoTimeout(5_000);
+            OutputStream out = client.getOutputStream();
+            long giveUp = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            try {
+                // Never finishes the document; each byte arrives well inside the idle timeout.
+                while (System.nanoTime() < giveUp) {
+                    out.write('<');
+                    out.flush();
+                    Thread.sleep(100);
+                    if (server.stats().connections() > 0 && server.stats().openConnections() == 0) break;
+                }
+            } catch (SocketException closed) {
+                // The server hung up mid-drip, which is the point.
+            }
+            awaitValue(0, () -> server.stats().openConnections());
+        }
+    }
+
+    @Test
+    @DisplayName("lets a connection sit quiet between frames past the frame deadline")
+    void deadlineDoesNotApplyBetweenFrames() throws Exception {
+        // ATAK leaves its connection open after sending, so silence between frames is normal and
+        // only the idle timeout governs it.
+        CountDownLatch received = new CountDownLatch(2);
+        server = new UnicastCotServer((channel, frame, source) -> received.countDown(), 300);
+        int port = startOrSkip(server);
+
+        try (Socket client = new Socket(LOOPBACK, port)) {
+            OutputStream out = client.getOutputStream();
+            out.write(TakFrame.encodeXml(beacon()));
+            out.flush();
+            Thread.sleep(1_000);
+            out.write(TakFrame.encodeXml(beacon()));
+            out.flush();
+
+            assertTrue(received.await(5, TimeUnit.SECONDS), "the second frame after a quiet gap was lost");
+        }
+    }
+
+    private static com.igniterealtime.openfire.plugin.samessage.cot.CotEvent beacon() throws Exception {
+        return CotXml.parse("""
+            <event version="2.0" uid="ANDROID-TEST" type="a-f-G-U-C" how="h-e"
+                   time="2026-03-15T15:30:00.000Z" start="2026-03-15T15:30:00.000Z"
+                   stale="2026-03-15T15:30:45.000Z">
+              <point lat="12.5" lon="91.5" hae="100" ce="10" le="10"/>
+              <detail/>
+            </event>
+            """);
+    }
+
     /** End of stream or a reset both mean the server let go; a read timeout means it did not. */
     private static void assertClosedByPeer(InputStream in) throws IOException {
         try {

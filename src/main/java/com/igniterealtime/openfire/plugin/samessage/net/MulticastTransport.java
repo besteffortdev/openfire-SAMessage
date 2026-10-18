@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>Decoding happens on the receive thread and failures are counted, not thrown: this is a shared
  * segment where truncated packets and unrelated traffic are normal, and one bad datagram must
- * never stop the listener.</p>
+ * never stop the listener — not even one that trips a bug in the codec itself.</p>
  */
 public class MulticastTransport {
 
@@ -166,6 +166,16 @@ public class MulticastTransport {
                     ep.decodeFailures.incrementAndGet();
                     Log.debug("{}: undecodable {}-byte datagram from {}: {}",
                         ep.channel, packet.getLength(), packet.getAddress(), e.getMessage());
+                    continue;
+                } catch (RuntimeException | StackOverflowError e) {
+                    // Not bad input but a codec defect that bad input found. Either one kills
+                    // this thread if it escapes — and with it every datagram on this group until
+                    // the plugin reloads, which is what one crafted packet did in 0.3.2. The
+                    // overflow is caught by name: it leaves the stack unwound and the thread
+                    // sound, which an OutOfMemoryError or a linkage error would not.
+                    ep.decodeFailures.incrementAndGet();
+                    Log.warn("{}: the decoder failed on a {}-byte datagram from {}; dropped it",
+                        ep.channel, packet.getLength(), packet.getAddress(), e);
                     continue;
                 }
 

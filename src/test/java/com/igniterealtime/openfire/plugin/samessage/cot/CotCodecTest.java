@@ -164,6 +164,30 @@ class CotCodecTest {
             // hard parse failure rather than something the reader merely declines to expand.
             assertThrows(CotParseException.class, () -> CotXml.parse(xxe));
         }
+
+        @Test
+        @DisplayName("refuses deep nesting as a parse failure, not a stack overflow")
+        void refusesDeepNesting() {
+            // The 0.3.2 attack: one 63 KB datagram of nested elements overflowed dom4j's recursive
+            // copy and killed the receive thread. It must now be an ordinary decode failure.
+            assertThrows(CotParseException.class, () -> TakFrame.decode(nested(9_000)));
+            assertThrows(CotParseException.class, () -> TakFrame.decode(nested(CotXml.MAX_ELEMENT_DEPTH)));
+        }
+
+        @Test
+        @DisplayName("still accepts nesting up to the limit")
+        void acceptsNestingAtTheLimit() throws Exception {
+            // event and detail are two of the levels, so this is exactly MAX_ELEMENT_DEPTH deep.
+            CotEvent e = TakFrame.decode(nested(CotXml.MAX_ELEMENT_DEPTH - 2)).event();
+            assertNotNull(e.detail.element("a"));
+        }
+
+        /** A chat event with {@code levels} nested elements inside {@code <detail>}. */
+        private static byte[] nested(int levels) {
+            StringBuilder sb = new StringBuilder("<event version='2.0' uid='x' type='b-t-f'><detail>");
+            sb.append("<a>".repeat(levels)).append("</a>".repeat(levels));
+            return sb.append("</detail></event>").toString().getBytes(StandardCharsets.UTF_8);
+        }
     }
 
     @Nested
@@ -312,6 +336,23 @@ class CotCodecTest {
 
             assertEquals("b-t-f", e.type);
             assertEquals("UID-1", e.uid);
+        }
+
+        @Test
+        @DisplayName("applies the nesting limit to the xmlDetail fragment too")
+        void refusesDeepXmlDetail() {
+            // Protobuf carries GeoChat's whole payload as an XML fragment, parsed by the same
+            // reader — so the same attack arrives this way just as easily.
+            Element detail = org.dom4j.DocumentHelper.createElement("detail");
+            Element cursor = detail;
+            for (int i = 0; i < CotXml.MAX_ELEMENT_DEPTH + 10; i++) cursor = cursor.addElement("a");
+            CotEvent e = new CotEvent();
+            e.type = CotEvent.TYPE_CHAT;
+            e.uid = "UID-1";
+            e.detail = detail;
+
+            byte[] frame = TakFrame.encodeMesh(TakMessage.of(e));
+            assertThrows(CotParseException.class, () -> TakFrame.decode(frame));
         }
     }
 

@@ -40,6 +40,14 @@ public class ProtocolNegotiator {
      */
     private static final int PEER_TIMEOUT_MULTIPLIER = 3;
 
+    /**
+     * Most peers tracked at once. Every SA beacon with a fresh UID is a "peer", so without a bound
+     * a flood of random UIDs grew this map for as long as the timeout window — minutes at line rate.
+     * A new peer is ignored when full; at worst that keeps the bridge at protobuf for a real
+     * XML-only newcomer until the flood's entries time out.
+     */
+    static final int MAX_PEERS = 1000;
+
     private record Peer(TakControl control, long lastSeen) {
     }
 
@@ -89,6 +97,7 @@ public class ProtocolNegotiator {
         CotEvent event = frame.event();
         String uid = uidOf(control, event);
         if (uid == null || uid.isEmpty() || uid.equals(ourUid)) return;
+        if (!hasRoomFor(uid)) return;
 
         if (control != null) {
             Peer previous = peers.put(uid, new Peer(control, System.currentTimeMillis()));
@@ -170,6 +179,17 @@ public class ProtocolNegotiator {
     public int peerCount() {
         expire();
         return peers.size();
+    }
+
+    /**
+     * Whether a frame from this UID may be recorded: always for a known peer, and for a new one
+     * only below {@link #MAX_PEERS}. Expiry runs only once the map looks full, so the ordinary
+     * per-datagram path stays a single lookup.
+     */
+    private boolean hasRoomFor(String uid) {
+        if (peers.containsKey(uid) || peers.size() < MAX_PEERS) return true;
+        expire();
+        return peers.size() < MAX_PEERS;
     }
 
     private void expire() {

@@ -4,7 +4,9 @@ import org.dom4j.Document;
 import org.dom4j.DocumentHelper;
 import org.dom4j.Element;
 import org.dom4j.io.SAXReader;
+import org.xml.sax.Attributes;
 import org.xml.sax.SAXException;
+import org.xml.sax.helpers.XMLFilterImpl;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
@@ -30,6 +32,13 @@ public final class CotXml {
      */
     private static final DateTimeFormatter COT_TIME =
         DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC);
+
+    /**
+     * Deepest element nesting accepted, counting {@code <event>} itself. Real CoT is shallow —
+     * {@code event/detail/__chat/chatgrp} is four, and the deepest drawing shapes ATAK produces are
+     * a few more — so this is generous for traffic and tiny for the stack.
+     */
+    static final int MAX_ELEMENT_DEPTH = 64;
 
     private CotXml() {
     }
@@ -180,6 +189,13 @@ public final class CotXml {
      * and unauthenticated from a shared radio segment, so DTD processing and external entity
      * resolution — the whole XXE and billion-laughs family — are switched off outright rather
      * than merely restricted.
+     *
+     * <p>Nesting depth is capped too ({@link DepthLimit}), and that one is not optional hygiene.
+     * The SAX parse itself copes with any depth, but dom4j's {@code createCopy} — which
+     * {@link #fromElement} calls on {@code <detail>} — recurses once per level. About 9,000 levels
+     * fit in one 63 KB datagram and overflow a default thread stack; {@code StackOverflowError} is
+     * not an {@code Exception}, so it went straight past every catch and permanently killed the
+     * multicast receive thread in 0.3.2.</p>
      */
     private static SAXReader reader() throws SAXException {
         SAXReader reader = new SAXReader();
@@ -189,7 +205,37 @@ public final class CotXml {
         reader.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
         reader.setIncludeExternalDTDDeclarations(false);
         reader.setIncludeInternalDTDDeclarations(false);
+        reader.setXMLFilter(new DepthLimit());
         return reader;
+    }
+
+    /**
+     * Fails a parse as soon as an element opens deeper than {@link #MAX_ELEMENT_DEPTH}, before
+     * dom4j has built anything deep enough to recurse on.
+     *
+     * <p>A SAX filter rather than the JDK's {@code jdk.xml.maxElementDepth} property, because that
+     * property only exists on the JDK's built-in parser: whichever SAX implementation JAXP finds on
+     * Openfire's classpath is the one that runs, and an unrecognised property is an error there,
+     * not a no-op. A filter sits above the parser and holds for all of them. One instance per
+     * reader, since it carries the depth of the document being read.</p>
+     */
+    private static final class DepthLimit extends XMLFilterImpl {
+        private int depth;
+
+        @Override
+        public void startElement(String uri, String localName, String qName, Attributes atts)
+            throws SAXException {
+            if (++depth > MAX_ELEMENT_DEPTH) {
+                throw new SAXException("CoT XML nested deeper than " + MAX_ELEMENT_DEPTH + " elements");
+            }
+            super.startElement(uri, localName, qName, atts);
+        }
+
+        @Override
+        public void endElement(String uri, String localName, String qName) throws SAXException {
+            depth--;
+            super.endElement(uri, localName, qName);
+        }
     }
 
     private static String attr(Element el, String name, String fallback) {
