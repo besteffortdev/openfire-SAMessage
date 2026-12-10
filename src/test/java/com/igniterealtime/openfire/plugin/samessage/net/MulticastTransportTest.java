@@ -125,6 +125,27 @@ class MulticastTransportTest {
     }
 
     @Test
+    @DisplayName("survives a stack overflow in the listener, as Openfire's MUC once caused")
+    void survivesListenerStackOverflow() throws Exception {
+        // 2026-12-10: Openfire's MUC recursed without end under the listener; the error ended the SA
+        // receive thread, and every contact on the group vanished until the plugin was reloaded.
+        CountDownLatch second = new CountDownLatch(1);
+        AtomicBoolean first = new AtomicBoolean(true);
+        transport = new MulticastTransport((channel, frame, source) -> {
+            if (first.getAndSet(false)) throw new StackOverflowError("simulated MUC recursion");
+            second.countDown();
+        });
+        startOrSkip(transport, true);
+
+        byte[] frame = TakFrame.encodeMesh(TakMessage.of(
+            new com.igniterealtime.openfire.plugin.samessage.cot.TakControl(1, 1, "PEER")));
+        transport.send(MulticastTransport.Channel.SA, frame);
+        transport.send(MulticastTransport.Channel.SA, frame);
+
+        assertTrue(second.await(5, TimeUnit.SECONDS), "the receive thread died with the listener");
+    }
+
+    @Test
     @DisplayName("survives a datagram nested deep enough to overflow the stack")
     void survivesDeepNesting() throws Exception {
         // The 0.3.2 attack, end to end: this one datagram killed the chat receive thread for good,

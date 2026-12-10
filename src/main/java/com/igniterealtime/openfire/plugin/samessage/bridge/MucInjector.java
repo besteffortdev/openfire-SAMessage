@@ -105,18 +105,7 @@ public class MucInjector {
             if (status == null || status.isBlank()) return true;
         }
 
-        Presence presence = new Presence();
-        presence.setFrom(occupantJid);
-        presence.setTo(new JID(room.getJID().getNode(), room.getJID().getDomain(), wanted));
-        if (status != null && !status.isBlank()) presence.setStatus(status);
-
-        if (current == null) {
-            // A join. maxchars=0 stops the room replaying its history to an address that discards it.
-            Element x = presence.getElement().addElement("x", NS_MUC);
-            x.addElement("history").addAttribute("maxchars", "0");
-        }
-
-        XMPPServer.getInstance().getPacketRouter().route(presence);
+        sendPresence(room, occupantJid, wanted, status, current == null);
 
         MUCOccupant joined = room.getOccupantByFullJID(occupantJid);
         if (joined == null) {
@@ -146,6 +135,70 @@ public class MucInjector {
         if (occupant == null) return;
         sendLeave(room, occupant);
         Log.info("mesh contact {} left {}", LogSafe.text(occupant.getNickname()), roomJid);
+    }
+
+    /**
+     * Runs a change to a mesh contact's group membership with the contact out of every room, then
+     * puts them back. Openfire tells every room when a group gains or loses a member; a room that
+     * holds that member as an occupant and broadcasts no moderator presence then hands its own
+     * presence update back to itself until the stack overflows (Openfire 5.1). Outside a room, the
+     * change touches no occupant. Normally the callers already order things so nobody is in a room.
+     */
+    public void withoutOccupant(JID contactJid, Runnable change) {
+        List<Seat> held = contactJid == null ? List.of() : seatsOf(contactJid.asBareJID());
+        for (Seat seat : held) {
+            sendLeave(seat.room(), seat.occupant());
+        }
+        try {
+            change.run();
+        } finally {
+            for (Seat seat : held) {
+                Presence was = seat.occupant().getPresence();
+                sendPresence(seat.room(), seat.occupant().getUserAddress(), seat.occupant().getNickname(),
+                    was == null ? null : was.getStatus(), true);
+            }
+            if (!held.isEmpty()) {
+                Log.debug("stepped {} out of {} room(s) to change its contact-list group", contactJid, held.size());
+            }
+        }
+    }
+
+    /** One occupancy of a room, kept with its room: the occupant does not expose it. */
+    private record Seat(MUCRoom room, MUCOccupant occupant) {
+    }
+
+    /** Every room occupancy of one mesh contact, on every MUC service. */
+    private List<Seat> seatsOf(JID bareJid) {
+        List<Seat> found = new ArrayList<>();
+        if (!isMeshJid(bareJid)) return found;
+        for (MultiUserChatService service : services()) {
+            for (MUCRoom room : service.getActiveChatRooms()) {
+                try {
+                    for (MUCOccupant occupant : room.getOccupantsByBareJID(bareJid)) {
+                        found.add(new Seat(room, occupant));
+                    }
+                } catch (UserNotFoundException notHere) {
+                    // Not in this room.
+                }
+            }
+        }
+        return found;
+    }
+
+    /**
+     * Sends a mesh contact's presence into a room: a join, which asks for no history, or an update.
+     * maxchars=0 stops the room replaying its history to an address that discards it.
+     */
+    private static void sendPresence(MUCRoom room, JID occupantJid, String nickname, String status, boolean join) {
+        Presence presence = new Presence();
+        presence.setFrom(occupantJid);
+        presence.setTo(new JID(room.getJID().getNode(), room.getJID().getDomain(), nickname));
+        if (status != null && !status.isBlank()) presence.setStatus(status);
+        if (join) {
+            Element x = presence.getElement().addElement("x", NS_MUC);
+            x.addElement("history").addAttribute("maxchars", "0");
+        }
+        XMPPServer.getInstance().getPacketRouter().route(presence);
     }
 
     /** Withdraws every mesh contact from one room — used when a binding is disabled or removed. */
@@ -272,6 +325,22 @@ public class MucInjector {
             }
         }
         return null;
+    }
+
+    /** Bare JIDs of this server's own users in a room; mesh occupants and remote users are left out. */
+    public Set<JID> localUsersIn(String roomJid) {
+        MUCRoom room = findRoom(roomJid);
+        if (room == null) return Set.of();
+
+        XMPPServer server = XMPPServer.getInstance();
+        Set<JID> users = new HashSet<>();
+        for (MUCOccupant occupant : room.getOccupants()) {
+            JID address = occupant.getUserAddress();
+            if (address == null || address.getNode() == null || isMeshJid(address)) continue;
+            if (!server.isLocal(address)) continue;
+            users.add(address.asBareJID());
+        }
+        return users;
     }
 
     private List<MUCOccupant> meshOccupantsOf(MUCRoom room) {

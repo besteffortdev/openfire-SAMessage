@@ -42,11 +42,7 @@ public class LoopGuard {
     public boolean isOwnTraffic(CotEvent event) {
         if (event == null) return false;
 
-        String tag = flowTag;
-        if (tag != null && !tag.isEmpty()) {
-            Element flowTags = event.detailChild("_flow-tags_");
-            if (flowTags != null && flowTags.attribute(tag) != null) return true;
-        }
+        if (carriesOurFlowTag(event)) return true;
 
         String prefix = uidPrefix;
         if (prefix != null && !prefix.isEmpty() && event.uid != null) {
@@ -54,6 +50,14 @@ public class LoopGuard {
             if (event.uid.startsWith(prefix) || event.uid.startsWith("GeoChat." + prefix)) return true;
         }
         return false;
+    }
+
+    /** True if the event carries our {@code _flow-tags_} marker, which only this bridge writes. */
+    public boolean carriesOurFlowTag(CotEvent event) {
+        String tag = flowTag;
+        if (event == null || tag == null || tag.isEmpty()) return false;
+        Element flowTags = event.detailChild("_flow-tags_");
+        return flowTags != null && flowTags.attribute(tag) != null;
     }
 
     /**

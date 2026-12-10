@@ -13,3 +13,4 @@ target/
 # replacement list is itself an inventory of the real host names. Neither belongs in the repo it
 # sanitizes — least of all in the mirror that repo produces.
 .github-sync/
+*.pcapng

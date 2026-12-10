@@ -2,6 +2,7 @@ package com.igniterealtime.openfire.plugin.samessage.bridge;
 
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
 import org.xmpp.packet.JID;
+import org.xmpp.packet.Message;
 
 /**
  * What {@link MeshComponent} asks of the rest of the bridge: who is behind a mesh address, and how
@@ -27,4 +28,19 @@ public interface MeshDirectory {
      * @return false if it could not be transmitted, in which case the sender is told
      */
     boolean sendDirect(JID sender, MeshContact recipient, String body);
+
+    /** As {@link #sendDirect(JID, MeshContact, String)}, with the stanza, so its receipts can be returned. */
+    default boolean sendDirect(MeshContact recipient, Message message) {
+        return sendDirect(message.getFrom(), recipient, message.getBody());
+    }
+
+    /** A receipt or chat marker a user's client sent for an operator's message; true if it was one. */
+    default boolean userAcknowledged(Message ack) {
+        return false;
+    }
+
+    /** An error returned for a message delivered to a user; true if it was one of the bridge's. */
+    default boolean deliveryFailed(Message error) {
+        return false;
+    }
 }

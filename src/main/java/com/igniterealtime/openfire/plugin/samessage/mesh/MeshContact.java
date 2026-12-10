@@ -2,6 +2,8 @@ package com.igniterealtime.openfire.plugin.samessage.mesh;
 
 import com.igniterealtime.openfire.plugin.samessage.LogSafe;
 
+import java.net.InetAddress;
+
 /**
  * One ATAK operator heard on the mesh, assembled from their situational-awareness beacons. A live
  * holder: the registry updates its fields in place as new beacons arrive.
@@ -25,6 +27,9 @@ public class MeshContact {
 
     /** When this contact is considered gone: its last beacon's stale interval plus the grace period. */
     public volatile long expiresAt;
+
+    /** The host the last beacon came from; null for a contact heard only through chat. */
+    public volatile InetAddress source;
 
     public volatile double lat;
     public volatile double lon;

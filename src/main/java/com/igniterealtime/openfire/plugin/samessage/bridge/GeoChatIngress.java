@@ -5,6 +5,7 @@ import com.igniterealtime.openfire.plugin.samessage.RoomBinding;
 import com.igniterealtime.openfire.plugin.samessage.RoomBindingStore;
 import com.igniterealtime.openfire.plugin.samessage.cot.CotEvent;
 import com.igniterealtime.openfire.plugin.samessage.cot.GeoChatMessage;
+import com.igniterealtime.openfire.plugin.samessage.cot.GeoChatReceipt;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContactRegistry;
 import org.slf4j.Logger;
@@ -29,6 +30,9 @@ public class GeoChatIngress {
     /** Null until direct messaging is wired up; the room path does not depend on it. */
     private volatile DirectMessageBridge direct;
 
+    /** Null until delivery assurance is wired up; receipts are then dropped as before. */
+    private volatile MeshRetryQueue retries;
+
     private final AtomicLong delivered = new AtomicLong();
     private final AtomicLong droppedOwn = new AtomicLong();
     private final AtomicLong droppedDuplicate = new AtomicLong();
@@ -46,17 +50,24 @@ public class GeoChatIngress {
         this.direct = direct;
     }
 
+    public void setRetryQueue(MeshRetryQueue retries) {
+        this.retries = retries;
+    }
+
     /**
      * Handles one event received on the chat multicast group.
      *
      * @return true if it was delivered: into at least one room, or to a user as a private message
      */
     public boolean handle(CotEvent event) {
-        // Receipts share the chat channel but mean nothing to an XMPP client.
-        if (event == null || event.isChatReceipt()) return false;
+        if (event == null) return false;
+        if (event.isChatReceipt()) {
+            handleReceipt(event);
+            return false;
+        }
 
         GeoChatMessage message = GeoChatMessage.parse(event);
-        if (message == null || isEcho(event)) return false;
+        if (message == null || isEcho(event, message)) return false;
 
         // Chat proves the sender is on the air, and on a lossy link it may arrive before any beacon.
         MeshContact contact = contacts.touch(message.senderUid, message.senderCallsign);
@@ -77,8 +88,22 @@ public class GeoChatIngress {
         return relayToRooms(message, contact);
     }
 
-    /** Whether the event is our own transmission echoed back or a message already relayed; counted either way. */
-    private boolean isEcho(CotEvent event) {
+    /**
+     * Passes a receipt for one of our messages to the retry queue. Matched by message id, because a
+     * client may reuse our message's uid for its receipt; only our own receipts' echo is dropped.
+     */
+    private void handleReceipt(CotEvent event) {
+        MeshRetryQueue queue = retries;
+        if (queue == null || loopGuard.carriesOurFlowTag(event)) return;
+        GeoChatReceipt receipt = GeoChatReceipt.parse(event);
+        if (receipt != null) queue.onReceipt(receipt);
+    }
+
+    /**
+     * Whether the event is our own transmission echoed back or a message already relayed; counted
+     * either way. A repeated private message is answered with its receipt, since the sender missed it.
+     */
+    private boolean isEcho(CotEvent event, GeoChatMessage message) {
         if (loopGuard.isOwnTraffic(event)) {
             droppedOwn.incrementAndGet();
             Log.trace("dropping our own message echoed back: {}", LogSafe.text(event.uid));
@@ -87,6 +112,8 @@ public class GeoChatIngress {
         if (loopGuard.isDuplicate(event.uid)) {
             droppedDuplicate.incrementAndGet();
             Log.trace("dropping duplicate/retransmit: {}", LogSafe.text(event.uid));
+            DirectMessageBridge dm = direct;
+            if (dm != null) dm.repeated(message);
             return true;
         }
         return false;

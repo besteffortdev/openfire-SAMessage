@@ -16,6 +16,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 - [Admin console reference](#admin-console-reference)
 - [Mesh operators in contact lists](#mesh-operators-in-contact-lists)
 - [One-to-one chat with operators](#one-to-one-chat-with-operators)
+- [Ignoring a TAK Server](#ignoring-a-tak-server)
 - [Declarative config (openfire.xml)](#declarative-config-openfirexml)
 - [Configuration properties](#configuration-properties)
 - [Security](#security)
@@ -92,7 +93,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 
 ```bash
 mvn package             # → target/samessage.jar (the Openfire plugin archive, ~180 KB)
-mvn test                # 178 tests, no server required
+mvn test                # 246 tests, no server required
 mvn -o clean package    # must also pass: offline builds are a supported path
 ```
 
@@ -282,6 +283,79 @@ ATAK client with no GPS fix does, so no coordinates are invented for accounts th
 **Two operators using the same callsign are one contact with two resources.** That is faithful:
 GeoChat addresses by callsign and would deliver to both of them anyway.
 
+**A user's first message waits 200 ms behind their beacon.** Sent straight after it, the message
+reached WinTAK but raised no notification, presumably because the contact did not exist yet. The
+wait (`firstMessageDelayMillis`) applies only to a message that causes the user to be announced,
+and anything else they send meanwhile waits for the same moment, so the order is kept. The message
+is held on the bridge's own scheduler, never on an Openfire thread.
+
+### Delivery: receipts and retransmits
+
+A radio link loses packets, so one-to-one chat is acknowledged end to end. Both switches are **on**
+by default, as GeoChat itself does inside the mesh, and both act only on one-to-one chat, which is
+itself off until switched on.
+
+| Direction | What happens |
+|---|---|
+| user → operator | The message is retransmitted, unchanged, until the operator's **read** receipt arrives: first after `retryIntervalSeconds` (20 s), then at a doubling interval up to five minutes. A **delivered** receipt slows it straight to five minutes, where it serves only to recover a read receipt lost on the air. After `retryWindowSeconds` (30 min) the bridge gives up. Retransmits give way to the outbound rate limit; they never displace a new message. |
+| operator → user | The XMPP message asks for an XEP-0184 receipt and XEP-0333 markers. The operator is sent `b-t-f-d` when the user's client confirms receipt, and `b-t-f-r` when it reports the message displayed, never before. A user who is offline gets it from Openfire's offline store; one Openfire returns is redelivered at a growing interval. |
+| either | Each receipt reaches the other side: an operator's delivered and read receipts tick the XMPP sender's message, and a retransmit from an operator of something already delivered is answered with its receipt again, not shown to the user twice. |
+
+- **Room messages are not retransmitted by default** (`retryRoomMessages`). GeoChat clients are not
+  known to send receipts for team or All Chat Rooms messages, so a room message would be resent for
+  the whole window. Switch it on only once a live test shows room receipts arriving.
+- **The receipt format is WinTAK's own**, copied from a capture of WinTAK 5.5 acknowledging one of
+  our messages: a `__chat` element written from the acknowledger's side (`chatroom` and `id` name
+  the original sender, `senderCallsign` and `chatgrp@uid0` the acknowledger), a `link` to the
+  acknowledger's contact, and the message id as the event uid. The first version, with
+  `__chatreceipt`, was ignored by WinTAK. Incoming receipts are accepted in that form and in the
+  other places clients put the message id (`__chatreceipt`, a link to the message, the event uid).
+  Whether ATAK on Android also accepts this form, and whether it keeps a single copy of a
+  retransmitted message, is not yet confirmed; the retransmit is the same event, uid and
+  `messageId`.
+- Everything is held in memory, so a plugin reload forgets pending retransmits and receipts. Saving
+  the settings does not.
+
+### Announcing users in bridged rooms
+
+A third switch, *Also announce users while they are in a bridged room*
+(`plugin.samessage.meshPresenceRooms`), widens the announcement from conversations to room
+membership. With it on, a user who joins a room that relays onto the mesh is beaconed at once, so
+operators see who is in the room before anyone speaks and can open a private chat with them
+straight away. The user is withdrawn, with an already-stale beacon, as soon as they leave the last
+such room, unless a private conversation still holds them.
+
+- Only **this server's own users**, and only in rooms whose binding is enabled with a direction
+  that relays onto the mesh. Mesh occupants and users from other servers are never beaconed.
+- One contact per account however many rooms or devices it is in, under the same UID and callsign
+  as a private message from that user. The 200-user cap covers both kinds of announcement.
+- It sits on top of *Announce chatting users on the mesh* and does nothing while that is off.
+- The beacon goes out at the negotiated TAK protocol version: **protobuf (TAK protocol 1)** with
+  `contact`, `__group` and `takv` as typed fields when every peer heard can decode it, and XML as
+  soon as one XML-only client is on the segment.
+
+---
+
+## Ignoring a TAK Server
+
+A TAK Server with a static subscription onto the mesh relays all its users' beacons and chat, and
+every one of them arrives from the server's own address. To keep them out of rosters and rooms, put
+that address in **Ignore CoT from** on the settings page (`plugin.samessage.ignoredSources`).
+
+- Entries are IP addresses or subnets, IPv4 or IPv6: `192.0.2.15`, `192.0.2.0/24`, `fd00::/8`.
+  Host names are refused, so the check never waits on DNS. An entry that does not parse is shown in
+  red on the settings page and skipped; the others still apply.
+- Everything from a matching sender is dropped before the bridge looks at it: beacons, GeoChat,
+  receipts and protocol-version announcements, so an XML-only relay cannot force the mesh back to
+  XML either. Frames arriving on the unicast reply port are filtered the same way.
+- On save, contacts already heard from a newly ignored sender are removed at once, rather than
+  lingering in rosters until their beacons go stale.
+- The settings page counts the messages dropped since the plugin started.
+
+This filters by the packet's sender, not by what the CoT claims, so it also ignores any genuine
+operator transmitting from that address. It is a traffic filter, not a security control: a sender
+on the segment can use any source address it likes.
+
 ---
 
 ## Declarative config (openfire.xml)
@@ -294,7 +368,8 @@ file** is pressed on the settings page.
 ```xml
 <jive>
   <samessage enabled="true">
-    <mesh interface="eth1" ttl="8" loopback="false" subdomain="mesh">
+    <mesh interface="eth1" ttl="8" loopback="false" subdomain="mesh"
+          ignoredSources="192.0.2.15">
       <sa group="239.2.3.1" port="6969"/>
       <geochat group="224.10.10.1" port="17012"/>
       <unicast port="4242"/>
@@ -304,8 +379,10 @@ file** is pressed on the settings page.
                remarksSource="BAO.F.ATAK"/>
     <roster sharing="true" group="ATAK Mesh" visibleTo="Ops,Field" directMessages="true"
             nicknameSuffix="-mesh"/>
-    <presence announce="true" team="White" role="Team Member"
-              staleSeconds="180" activeTtlSeconds="900"/>
+    <presence announce="true" rooms="false" team="White" role="Team Member"
+              staleSeconds="180" activeTtlSeconds="900" firstMessageDelayMillis="200"/>
+    <delivery receipts="true" retryUntilRead="true" retryRooms="false"
+              retryIntervalSeconds="20" retryWindowSeconds="1800"/>
     <defaults direction="BOTH" occupants="true">
       <rule pattern="cyan-*" chatroom="Cyan"/>
       <rule pattern="mesh-*" chatroom="All Chat Rooms"/>
@@ -366,6 +443,7 @@ ones marked **UI** additionally have a field on an admin page.
 | `plugin.samessage.chat.port` | `17012` | UI | |
 | `plugin.samessage.multicast.ttl` | `8` | UI | Router hops a transmitted CoT may cross (1–255). `1` confines traffic to the local segment and silently drops everything the moment a hop is routed. |
 | `plugin.samessage.multicast.loopback` | `false` | UI | Whether our own transmissions loop back to this host. |
+| `plugin.samessage.ignoredSources` | *(empty)* | UI | Senders whose CoT is dropped on arrival — contacts, chat, receipts and protocol announcements alike: IPv4/IPv6 addresses or subnets, separated by commas or spaces (`203.0.113.5, 198.51.100.0/24`). Host names are refused. See [Ignoring a TAK Server](#ignoring-a-tak-server). |
 | `plugin.samessage.protocolVersion` | `auto` | UI | Wire format: `auto` negotiates per the TAK spec, or pin `0` (XML) / `1` (protobuf). |
 | `plugin.samessage.egressMaxPerMinute` | `60` | UI | Outbound chat messages per minute across the whole bridge (1–6000). Excess is **dropped, not queued**. |
 | `plugin.samessage.contactStaleGraceSeconds` | `60` | UI | Grace added to a contact's own CoT `stale` time before it is treated as gone (0–3600), so one lost packet does not make someone flicker out of a room roster. |
@@ -380,9 +458,16 @@ ones marked **UI** additionally have a field on an admin page.
 | `plugin.samessage.meshNicknameSuffix` | `-mesh` | UI | Added after an operator's callsign wherever Openfire shows their name. Empty for the callsign alone. |
 | `plugin.samessage.directMessages` | `false` | UI | Carry one-to-one chat with operators to and from the radio. |
 | `plugin.samessage.meshPresence` | `false` | UI | Announce chatting users on the mesh as ATAK contacts. Required for operators to reply at all. |
+| `plugin.samessage.receipts` | `true` | UI | Bridge GeoChat delivered/read receipts with XEP-0184 receipts and XEP-0333 markers. See [Delivery](#delivery-receipts-and-retransmits). |
+| `plugin.samessage.retryUntilRead` | `true` | UI | Retransmit one-to-one messages to the mesh until the operator's read receipt arrives. |
+| `plugin.samessage.retryRoomMessages` | `false` | UI | Retransmit room messages too, until anyone's read receipt arrives. |
+| `plugin.samessage.retryIntervalSeconds` | `20` | UI | Wait before the first retransmit (5–600); doubles after each, up to five minutes. |
+| `plugin.samessage.retryWindowSeconds` | `1800` | UI | How long to keep retransmitting before giving up (60–86400). |
+| `plugin.samessage.meshPresenceRooms` | `false` | UI | Also announce this server's users while they are in a room that relays onto the mesh. Needs `meshPresence`. See [Announcing users in bridged rooms](#announcing-users-in-bridged-rooms). |
 | `plugin.samessage.meshTeam` | `White` | UI | ATAK team announced users join — one of ATAK's fixed palette. Its real purpose is map hygiene: pick a team no operator uses and they can hide it. |
 | `plugin.samessage.meshRole` | `Team Member` | | Role shown against announced users. Cosmetic, but ATAK expects the attribute. |
 | `plugin.samessage.meshContactStaleSeconds` | `180` | | How long an announced contact stays valid before ATAK expires it (30–3600). Re-announced well inside the window. |
+| `plugin.samessage.firstMessageDelayMillis` | `200` | | How long a user's first private message waits after the beacon that announces them (0–5000 ms), so the operator's client has made the contact first. Messages sent meanwhile wait for the same moment, in order. `0` sends at once. |
 | `plugin.samessage.meshActiveTtlSeconds` | `900` | | How long after their last private message a user keeps being announced (60–86400). This is what bounds the feature. |
 | `plugin.samessage.unicastPort` | `4242` | | TCP port direct CoT is accepted on **and** advertised as. The two uses cannot be separated. |
 
@@ -402,7 +487,9 @@ a glance:
 | **Unicast port is not wildcard-bound** | It binds the mesh interface's address only, so the TCP ingestion port is not exposed on the management network. 32 concurrent connections and at most 4 from any one address, 120 s idle timeout between frames, 30 s to deliver a frame once it has started, and a connection is dropped on the first undecodable frame. |
 | **Bounded parsing** | CoT XML — whole datagrams and protobuf's `xmlDetail` alike — is refused past 64 levels of nesting, and a decoder fault drops the datagram instead of ending the receive thread. Before 0.3.3, one deeply nested datagram stopped the bridge hearing that group until the plugin was reloaded. |
 | **Bounded contact tracking** | At most 500 mesh contacts and 1,000 protocol peers are tracked; past that, newcomers are refused rather than established contacts evicted. One beacon keeps a contact alive for at most an hour plus the grace period, however far out its stale time is. |
-| **Bounded announcements** | At most 200 users announced, only while actually in a conversation, each expiring on its own TTL. The account directory is never beaconed. |
+| **Bounded retransmits** | On by default but only for one-to-one chat, which ships off; room messages are not retransmitted unless switched on. At most 500 messages await a receipt, each for at most the retry window, at a doubling interval, and retransmits yield to the outbound rate limit. |
+| **Bounded announcements** | At most 200 users announced, only while actually in a conversation (each expiring on its own TTL) or, if `meshPresenceRooms` is on, in a room that relays onto the mesh. The account directory is never beaconed. |
+| **Ignored senders** | `ignoredSources` drops every frame from the listed addresses or subnets before any processing, on the multicast groups and the unicast port alike. Literal addresses only, never resolved through DNS. |
 | **Loop prevention** | Own-UID prefix, `<_flow-tags_>` marker, and recently-seen UID suppression — any one of which stops an echo. |
 | **Nothing written to LDAP/AD** | The plugin's own group holds the contacts; LDAP groups are named only as the *audience*. The group provider is left exactly as configured. |
 | **Nothing persisted per user** | Shared-group roster items live in memory, so a contact going off the air leaves nothing behind in anyone's stored roster. |
@@ -456,8 +543,9 @@ every restart would fragment into many contacts in every operator's client. It i
 the reverse direction work: an inbound GeoChat naming that UID in `chatgrp` or `__chat@id` resolves
 straight back to the user, so a rename or a nickname change never breaks a conversation.
 
-Position beacons are emitted only for users actually in a private conversation, and only when
-*Announce chatting users on the mesh* is on. Without it, XMPP users cost no recurring radio
+Position beacons are emitted only for users actually in a private conversation, or in a bridged
+room when *Also announce users while they are in a bridged room* is on, and only when *Announce
+chatting users on the mesh* is on. Without it, XMPP users cost no recurring radio
 bandwidth and appear on nobody's map.
 
 **Mesh operators** are addressed as `<callsign>@mesh.<domain>` and displayed by their callsign. They
@@ -481,7 +569,7 @@ see [Status](#status).
 | Format detection | first byte `0xbf` → TAK frame, else XML (`0xbf` is never a valid leading UTF-8 byte) |
 | Mesh framing | `0xbf <version varint> 0xbf <TakMessage>` — **UDP multicast *and* TCP peer-to-peer** |
 | Stream framing | `0xbf <length varint> <TakMessage>` — TAK **Server** connections; decoded, never produced |
-| GeoChat type | `b-t-f`; receipts `b-t-f-d` (delivered), `b-t-f-r` (read), both ignored |
+| GeoChat type | `b-t-f`; receipts `b-t-f-d` (delivered), `b-t-f-r` (read), bridged for one-to-one chat (see [Delivery](#delivery-receipts-and-retransmits)) |
 | Contact type | `a-f-G-U-C` — friendly ground unit, the only family ATAK accepts as a contact |
 | Version negotiation | broadcast `TakControl` ≥ every 60 s; transmit at the highest version *all* peers support, else XML. A zero in either version field means version **1**, not 0. |
 
@@ -541,7 +629,7 @@ src/main/resources/
   readme.html                            in-console usage documentation
   samessage_i18n.properties              property descriptions (PropertyBundleTest enforces them)
 src/main/webapp/                         three admin console JSPs
-src/test/java/                           178 tests, no server required
+src/test/java/                           246 tests, no server required
 docs/
   java-code-standards.md                 the standard this repo is reviewed against
   design-notes.md                        why the code is the way it is
@@ -583,10 +671,15 @@ Open items:
 1. **`remarks@source`** — outbound messages use `BAO.F.ATAK.<uid>`, chosen for maximum compatibility
    on the theory that the UID already identifies us unambiguously. Still not confirmed against how
    ATAK parses the field.
-2. **Contact lists on an LDAP-backed server** need `HybridGroupProvider` chained in before the
+2. **Receipts and retransmits** (0.3.5): WinTAK 5.5's receipts reach XMPP users, and the receipts
+   the bridge sends now copy WinTAK's own format from a capture; see
+   [Delivery](#delivery-receipts-and-retransmits). Still to confirm on a live client: that WinTAK
+   ticks the bridge's receipts in that form, that ATAK on Android does too, that clients send
+   receipts for one-to-one chat only, and that a retransmitted message shows once.
+3. **Contact lists on an LDAP-backed server** need `HybridGroupProvider` chained in before the
    plugin's group can be created; until then the settings page reports it rather than failing
    silently. See [With LDAP or Active Directory](#with-ldap-or-active-directory).
-3. **The multicast ports are bound to the wildcard address.** UDP 6969 and 17012 accept unicast
+4. **The multicast ports are bound to the wildcard address.** UDP 6969 and 17012 accept unicast
    datagrams arriving on *any* interface, not only the mesh one, so firewall them to the mesh
    interface on a multi-homed host. Unlike TCP 4242, they cannot simply be bound to one address
    without losing multicast reception on some stacks.

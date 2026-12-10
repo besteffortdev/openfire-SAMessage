@@ -216,6 +216,31 @@ On the XMPP side, a room message from a mesh JID is never relayed back out. Outb
 remembered before transmitting, because with loopback or a repeater the echo can arrive before
 `send` returns.
 
+## Receipts and retransmits (0.3.5)
+
+- **The receipt format is copied from WinTAK.** The first version was a hedge built without a
+  capture: it wrote `__chatreceipt@messageId`, a `link` to the message's event uid and the message
+  id as its own uid, and WinTAK 5.5 ignored it. A capture of WinTAK acknowledging our message showed
+  its form: `__chat` written as if the acknowledger were sending to the original sender (`chatroom`
+  and `id` name that sender, `senderCallsign` and `chatgrp@uid0` the acknowledger, `chatgrp@uid1`
+  and `@id` the sender), a `link` to the acknowledger's contact, the message id as the event uid,
+  and no `contact` or `marti`. `GeoChatReceipt` now writes exactly that, and still reads
+  `__chatreceipt`, `__chat`, a link to the message or the event uid, in that order.
+- **A receipt is matched by message id, not filtered by uid.** A client may give its receipt our
+  message's uid, which carries our prefix and would be dropped as our own echo. Only our flow tag
+  marks our own receipts.
+- **Retransmits are the same event.** Same uid, `messageId` and time, so a client keyed on either
+  keeps one copy. A new uid per attempt would guarantee duplicates on every client.
+- **Read, not delivered, ends the retries.** A delivered receipt slows them to five minutes instead,
+  because the one thing a later retransmit can still achieve is prompting the client to re-send a
+  read receipt lost on the air. The same reasoning answers an operator's retransmit with its receipt.
+- **Rooms are excluded by default** because, as far as is known, clients acknowledge one-to-one chat
+  only; tracking a room message would retransmit it for the whole window.
+- **Inbound tracking outlives the one-minute duplicate cache.** Keyed by sender UID and message id
+  for 24 hours, it also stops a late retransmit from reaching the user twice.
+- **A returned message is never a message.** Openfire bounces carry the original body; before
+  0.3.5 the component sent that body onto the radio as if the user had written it.
+
 ## Admin console
 
 - **CSRF.** `PluginServlet` checks the submitted token against the session's copy and redirects on a
@@ -230,6 +255,8 @@ remembered before transmitting, because with loopback or a repeater the echo can
 
 ## Defaults
 
+- `receipts` and `retryUntilRead` ship **on**, because they only act on one-to-one chat, which itself
+  ships off; `retryRoomMessages` ships off.
 - `rosterSharing`, `directMessages` and `meshPresence` ship off, independently. Contact lists, private
   chat and beaconing users onto the air are three separate decisions.
 - Rate limits drop rather than queue: a chat message delivered minutes late misleads, and an unbounded
@@ -239,3 +266,22 @@ remembered before transmitting, because with loopback or a repeater the echo can
   is still unconfirmed (README, Status).
 - The announced users' `team` must be from ATAK's fixed palette, which the file reader canonicalises,
   because ATAK silently ignores any other value.
+
+## Openfire's MUC recursion on group changes (0.3.5)
+
+- **What happens.** Openfire 5.1 notifies every MUC room when a group gains or loses a member
+  (`MUCRoom.memberAdded` / `memberRemoved`). A room holding that member as an occupant sends an
+  updated presence with the room's own self-occupant as sender. If the room broadcasts no presence
+  for moderators (`rolestobroadcast` without moderator; the lab's busiest room had `0`), the room hands
+  that presence back to the self-occupant, whose nickname is null, so `MUCOccupant.send` gives it to
+  the room again, without end, until the stack overflows.
+- **How it hit the bridge.** A beacon's thread joined the contact to its rooms and then added it to
+  the contact-list group. The overflow escaped the listener and ended the SA receive thread, so the
+  group went unread (the socket's receive queue filled) and no operator reappeared until a reload.
+- **The rule.** A mesh contact's group membership never changes while it is in a room: roster first
+  on arrival, rooms first on departure, and a rename swaps group addresses between leaving and
+  rejoining. Every group write also runs inside `MucInjector.withoutOccupant`, which steps the contact
+  out of any room it is in and back, for the paths that cannot be ordered (switching contact-list
+  sharing on while operators are in rooms). Shutdown withdraws occupants before emptying the group.
+- **Belt and braces.** The receive threads and the scheduler's tasks catch `StackOverflowError`, which
+  leaves a thread sound, so a recursion anywhere under them costs one frame, not the whole group.

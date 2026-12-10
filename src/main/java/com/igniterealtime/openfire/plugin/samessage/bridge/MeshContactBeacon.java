@@ -15,14 +15,19 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.xmpp.packet.JID;
 
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /**
- * Announces XMPP users on the mesh as ATAK contacts while they are in a private conversation. ATAK
- * opens a private conversation only with a known contact, so without this an operator cannot reply.
- * Beacons carry no position and go out only for users who have chatted within the active TTL.
+ * Announces XMPP users on the mesh as ATAK contacts: while they are in a private conversation, and,
+ * when switched on, while they occupy a bridged room. Beacons carry no position and go out at the
+ * negotiated TAK protocol version, so a protobuf mesh receives them as protobuf.
  */
 public class MeshContactBeacon {
 
@@ -35,15 +40,27 @@ public class MeshContactBeacon {
     private static final String NO_ENDPOINT = "*:-1:stcp";
 
     /** Ceiling on simultaneously announced users, so a busy server cannot flood the segment. */
-    private static final int MAX_ANNOUNCED = 200;
+    static final int MAX_ANNOUNCED = 200;
 
     private final MulticastTransport transport;
     private final ProtocolNegotiator negotiator;
     private final GeoChatEgress egress;
     private final LoopGuard loopGuard;
 
+    /** Guards the two announcement sets, so the cap and the withdrawals see one consistent picture. */
+    private final Object lock = new Object();
+
     /** Bare JID → when that user was last part of a private conversation. */
     private final Map<JID, Long> active = new ConcurrentHashMap<>();
+
+    /** Bare JIDs announced because they occupy a bridged room. */
+    private final Set<JID> inRooms = ConcurrentHashMap.newKeySet();
+
+    /** Who occupies a bridged room right now; supplied by the manager, which can see MUC. */
+    private volatile Supplier<Collection<JID>> roomOccupants = List::of;
+
+    /** Room occupants refused at the last sync, so a full table is logged when it changes, not every sweep. */
+    private int lastRefused;
 
     private volatile UnicastCotServer unicast;
     private volatile String team = "White";
@@ -78,66 +95,171 @@ public class MeshContactBeacon {
         this.unicast = unicast;
     }
 
+    /** Where the bare JIDs of XMPP users in bridged rooms come from. */
+    public void setRoomOccupants(Supplier<Collection<JID>> source) {
+        this.roomOccupants = source == null ? List::of : source;
+    }
+
     public boolean isEnabled() {
         return SAMessageProperties.MESH_PRESENCE.getValue();
     }
 
+    /** Whether occupants of bridged rooms are announced too; only ever on top of {@link #isEnabled}. */
+    public boolean roomsEnabled() {
+        return isEnabled() && SAMessageProperties.MESH_PRESENCE_ROOMS.getValue();
+    }
+
+    /** Whether there is a socket to beacon on; until there is, the next sweep announces everyone. */
+    boolean onAir() {
+        return transport != null && transport.isRunning();
+    }
+
     /**
-     * Records that a user is in a private conversation. A newly active user is beaconed at once, so
-     * the contact exists before the first message reaches the operator.
+     * Records that a user is in a private conversation. A newly announced user is beaconed at once,
+     * so the contact exists before the first message reaches the operator.
+     *
+     * @return true if this call beaconed a newly announced user
      */
-    public void markActive(JID user) {
-        if (user == null || !isEnabled()) return;
+    public boolean markActive(JID user) {
+        if (user == null || !isEnabled()) return false;
         JID bare = user.asBareJID();
 
-        boolean isNew = active.put(bare, System.currentTimeMillis()) == null;
-        if (isNew) {
-            if (active.size() > MAX_ANNOUNCED) {
+        synchronized (lock) {
+            boolean wasAnnounced = isAnnounced(bare);
+            active.put(bare, System.currentTimeMillis());
+            if (wasAnnounced) return false;
+
+            if (announced().size() > MAX_ANNOUNCED) {
                 // Refuse the newcomer: unannouncing someone mid-conversation would be worse.
                 active.remove(bare);
                 Log.warn("not announcing {} on the mesh: already announcing {} users",
                     bare, MAX_ANNOUNCED);
-                return;
+                return false;
             }
             Log.info("announcing {} on the mesh as an ATAK contact", bare);
             send(bare, staleSeconds);
+            return true;
         }
     }
 
-    /** Re-announces every active user and expires those who have gone quiet. Runs on the scheduler. */
-    public void beacon() {
-        if (!isEnabled()) {
-            if (!active.isEmpty()) withdrawAll();
-            return;
+    /**
+     * Brings the room announcements in line with who is in a bridged room now: a newcomer is beaconed
+     * at once, and someone who has left every bridged room is withdrawn unless a conversation holds them.
+     */
+    public void syncRooms() {
+        if (!onAir()) return;
+        synchronized (lock) {
+            reconcileRooms();
         }
-        long now = System.currentTimeMillis();
-        long expiry = now - (activeTtlSeconds * 1000L);
+    }
 
-        for (Map.Entry<JID, Long> entry : active.entrySet()) {
-            if (entry.getValue() < expiry) {
-                active.remove(entry.getKey());
-                Log.info("no longer announcing {} on the mesh — the conversation has been quiet "
-                    + "for {}s", entry.getKey(), activeTtlSeconds);
-                send(entry.getKey(), 0);          // stale immediately, so ATAK drops it now
-                continue;
+    /** Re-announces every announced user and expires those who have gone. Runs on the scheduler. */
+    public void beacon() {
+        synchronized (lock) {
+            if (!isEnabled()) {
+                if (!active.isEmpty() || !inRooms.isEmpty()) withdrawAllLocked();
+                return;
             }
-            send(entry.getKey(), staleSeconds);
+            Set<JID> justSent = reconcileRooms();
+            expireConversations();
+            for (JID user : announced()) {
+                if (!justSent.contains(user)) send(user, staleSeconds);
+            }
         }
     }
 
     /** Expires every announced contact. Called on shutdown so operators' lists do not keep ghosts. */
     public void withdrawAll() {
-        for (JID user : active.keySet()) {
+        synchronized (lock) {
+            withdrawAllLocked();
+        }
+    }
+
+    private void withdrawAllLocked() {
+        for (JID user : announced()) {
             send(user, 0);
         }
         active.clear();
+        inRooms.clear();
+    }
+
+    /** Returns the users it beaconed, so the sweep that called it does not send them twice. */
+    private Set<JID> reconcileRooms() {
+        Set<JID> present = roomsEnabled() ? occupantsNow() : Set.of();
+
+        for (JID user : inRooms) {
+            if (present.contains(user)) continue;
+            inRooms.remove(user);
+            if (active.containsKey(user)) continue;      // still in a private conversation
+            Log.info("no longer announcing {} on the mesh — they left the bridged rooms", user);
+            send(user, 0);
+        }
+
+        Set<JID> beaconed = new HashSet<>();
+        int refused = 0;
+        for (JID user : present) {
+            if (inRooms.contains(user)) continue;
+            boolean wasAnnounced = active.containsKey(user);
+            if (!wasAnnounced && announced().size() >= MAX_ANNOUNCED) {
+                refused++;
+                continue;
+            }
+            inRooms.add(user);
+            if (wasAnnounced) continue;
+            Log.info("announcing {} on the mesh as an ATAK contact: they are in a bridged room", user);
+            send(user, staleSeconds);
+            beaconed.add(user);
+        }
+        logRefusals(refused);
+        return beaconed;
+    }
+
+    private void logRefusals(int refused) {
+        if (refused != lastRefused && refused > 0) {
+            Log.warn("not announcing {} room occupant(s) on the mesh: already announcing {} users",
+                refused, MAX_ANNOUNCED);
+        }
+        lastRefused = refused;
+    }
+
+    /** Drops conversations quiet for longer than the TTL; a user still in a bridged room stays announced. */
+    private void expireConversations() {
+        long expiry = System.currentTimeMillis() - (activeTtlSeconds * 1000L);
+        for (Map.Entry<JID, Long> entry : active.entrySet()) {
+            if (entry.getValue() >= expiry) continue;
+            JID user = entry.getKey();
+            active.remove(user);
+            if (inRooms.contains(user)) continue;
+            Log.info("no longer announcing {} on the mesh — the conversation has been quiet for {}s",
+                user, activeTtlSeconds);
+            send(user, 0);          // stale immediately, so ATAK drops it now
+        }
+    }
+
+    private Set<JID> occupantsNow() {
+        Set<JID> present = new HashSet<>();
+        for (JID user : roomOccupants.get()) {
+            if (user != null) present.add(user.asBareJID());
+        }
+        return present;
+    }
+
+    private boolean isAnnounced(JID user) {
+        return active.containsKey(user) || inRooms.contains(user);
+    }
+
+    private Set<JID> announced() {
+        Set<JID> all = new HashSet<>(active.keySet());
+        all.addAll(inRooms);
+        return all;
     }
 
     public Stats stats() {
-        return new Stats(isEnabled(), active.size(), team, endpoint(), beacons.get(), failures.get());
+        return new Stats(isEnabled(), announced().size(), inRooms.size(), team, endpoint(),
+            beacons.get(), failures.get());
     }
 
-    public record Stats(boolean enabled, int announced, String team, String endpoint,
+    public record Stats(boolean enabled, int announced, int inRooms, String team, String endpoint,
                         long beacons, long failures) {
     }
 
@@ -147,7 +269,8 @@ public class MeshContactBeacon {
         return advertised == null ? NO_ENDPOINT : advertised;
     }
 
-    private void send(JID user, int stale) {
+    /** Encodes one beacon at the negotiated version and sends it on the SA group. */
+    void send(JID user, int stale) {
         try {
             CotEvent event = contactEvent(user, stale);
             // Recognise our own beacon if it echoes back, or our users would come back as mesh contacts.

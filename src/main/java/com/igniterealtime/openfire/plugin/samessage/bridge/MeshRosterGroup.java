@@ -16,6 +16,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.BiConsumer;
 
 /**
  * Puts mesh operators in users' contact lists by keeping one plugin-owned, shared Openfire group's
@@ -34,6 +35,12 @@ public class MeshRosterGroup {
 
     private volatile String groupName;
     private volatile boolean enabled;
+
+    /**
+     * Wraps every change to one member: {@link MucInjector#withoutOccupant} in the plugin, since
+     * changing the group of a room occupant can send Openfire's MUC into endless recursion.
+     */
+    private volatile BiConsumer<JID, Runnable> fence = (member, change) -> change.run();
 
     /** What visibility was last applied, so it is not rewritten on every contact update. */
     private volatile String appliedVisibility;
@@ -57,6 +64,11 @@ public class MeshRosterGroup {
         applyVisibility(group, visibleTo);
         retainOnly(keep);
         Log.info("mesh contacts will appear in rosters through the '{}' group", groupName);
+    }
+
+    /** Sets what every membership change runs inside; null runs them directly. */
+    public void setFence(BiConsumer<JID, Runnable> fence) {
+        this.fence = fence == null ? (member, change) -> change.run() : fence;
     }
 
     /** Empties the group and stops touching it. The group itself stays, since other settings may name it. */
@@ -121,7 +133,7 @@ public class MeshRosterGroup {
         JID bare = contactJid.asBareJID();
         try {
             if (group.getMembers().contains(bare)) return;
-            group.getMembers().add(bare);
+            fence.accept(bare, () -> group.getMembers().add(bare));
             Log.debug("{} is now visible in rosters", bare);
         } catch (RuntimeException e) {
             // A read-only or failing group provider refuses writes unchecked.
@@ -137,9 +149,9 @@ public class MeshRosterGroup {
 
         JID bare = contactJid.asBareJID();
         try {
-            if (group.getMembers().remove(bare)) {
-                Log.debug("{} is no longer visible in rosters", bare);
-            }
+            if (!group.getMembers().contains(bare)) return;
+            fence.accept(bare, () -> group.getMembers().remove(bare));
+            Log.debug("{} is no longer visible in rosters", bare);
         } catch (RuntimeException e) {
             Log.warn("could not remove {} from the '{}' roster group", bare, groupName, e);
         }
@@ -163,10 +175,10 @@ public class MeshRosterGroup {
                 if (!wanted.contains(member)) stale.add(member);
             }
             for (JID jid : stale) {
-                group.getMembers().remove(jid);
+                fence.accept(jid, () -> group.getMembers().remove(jid));
             }
             for (JID jid : wanted) {
-                if (!group.getMembers().contains(jid)) group.getMembers().add(jid);
+                if (!group.getMembers().contains(jid)) fence.accept(jid, () -> group.getMembers().add(jid));
             }
             if (!stale.isEmpty()) {
                 Log.info("withdrew {} stale mesh contact(s) from the '{}' roster group",

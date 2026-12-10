@@ -6,6 +6,7 @@ import com.igniterealtime.openfire.plugin.samessage.RoomBindingStore;
 import com.igniterealtime.openfire.plugin.samessage.Sha256;
 import com.igniterealtime.openfire.plugin.samessage.cot.CotEvent;
 import com.igniterealtime.openfire.plugin.samessage.cot.GeoChatMessage;
+import com.igniterealtime.openfire.plugin.samessage.cot.GeoChatReceipt;
 import com.igniterealtime.openfire.plugin.samessage.cot.TakFrame;
 import com.igniterealtime.openfire.plugin.samessage.cot.TakMessage;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
@@ -51,6 +52,9 @@ public class GeoChatEgress {
     /** Synthetic UID → the XMPP user it stands for; the inverse of {@link #uidFor}, which is a hash. */
     private final Map<String, JID> byUid = new ConcurrentHashMap<>();
 
+    /** Where transmitted messages wait for their receipts; null until delivery assurance is wired up. */
+    private volatile MeshRetryQueue retries;
+
     private volatile String uidPrefix = "OPENFIRE";
     private volatile String flowTag = "Openfire-SAMessage";
     private volatile String remarksSourcePrefix = "BAO.F.ATAK";
@@ -68,6 +72,10 @@ public class GeoChatEgress {
         this.negotiator = negotiator;
         this.loopGuard = loopGuard;
         this.globalLimiter = new RateLimiter(globalRatePerMinute);
+    }
+
+    public void setRetryQueue(MeshRetryQueue retries) {
+        this.retries = retries;
     }
 
     public void configure(String uidPrefix, String flowTag, String remarksSourcePrefix, int globalRatePerMinute) {
@@ -112,7 +120,10 @@ public class GeoChatEgress {
                 message.destinations.add(contact.displayName());
             }
         }
-        return transmit(message);
+        if (!transmit(message)) return false;
+        MeshRetryQueue queue = retries;
+        if (queue != null) queue.trackRoom(message);
+        return true;
     }
 
     /**
@@ -120,24 +131,52 @@ public class GeoChatEgress {
      * server-wide rate limit applies, since the message belongs to no room.
      */
     public boolean sendDirect(JID senderJid, String recipientUid, String recipientCallsign, String body) {
-        if (body == null || body.isBlank()) return false;
-        if (recipientCallsign == null || recipientCallsign.isBlank()) return false;
+        return sendDirectMessage(senderJid, recipientUid, recipientCallsign, body) != null;
+    }
+
+    /** As {@link #sendDirect}, returning the message transmitted, or null if it did not leave. */
+    public GeoChatMessage sendDirectMessage(JID senderJid, String recipientUid, String recipientCallsign,
+                                            String body) {
+        if (body == null || body.isBlank()) return null;
+        if (recipientCallsign == null || recipientCallsign.isBlank()) return null;
 
         if (!globalLimiter.tryAcquire()) {
             droppedRate.incrementAndGet();
             Log.warn("rate limit reached; dropping direct message from {} to {}",
                 senderJid, LogSafe.text(recipientCallsign));
-            return false;
+            return null;
         }
 
         String callsign = callsignFor(senderJid);
-        return transmit(directMessage(uidFor(senderJid, callsign), callsign,
-            recipientUid, recipientCallsign, body, remarksSourcePrefix));
+        GeoChatMessage message = directMessage(uidFor(senderJid, callsign), callsign,
+            recipientUid, recipientCallsign, body, remarksSourcePrefix);
+        return transmit(message) ? message : null;
+    }
+
+    /**
+     * Sends a message again exactly as first sent, so a client that already has it sees the same
+     * event. Retransmits yield to the rate limit rather than displace new messages.
+     */
+    public boolean retransmit(GeoChatMessage message) {
+        if (!globalLimiter.tryAcquire()) return false;
+        return transmit(message);
+    }
+
+    /** Transmits a delivery or read receipt for an operator's message; receipts are not rate limited. */
+    public boolean transmitReceipt(GeoChatReceipt receipt) {
+        CotEvent event = receipt.toCotEvent(flowTag);
+        return transmitEvent(event, "receipt " + receipt.kind + " to " + LogSafe.text(receipt.recipientCallsign));
     }
 
     /** Encodes a message at the negotiated version and sends it on the GeoChat group; true if it left. */
     private boolean transmit(GeoChatMessage message) {
-        CotEvent event = message.toCotEvent(flowTag);
+        boolean sentOk = transmitEvent(message.toCotEvent(flowTag),
+            "GeoChat from " + message.senderCallsign + " to '" + LogSafe.text(message.chatroom) + "'");
+        if (sentOk) sent.incrementAndGet();
+        return sentOk;
+    }
+
+    private boolean transmitEvent(CotEvent event, String what) {
         // Before transmitting: with loopback or a repeater, the echo can arrive before send returns.
         loopGuard.remember(event.uid);
 
@@ -147,10 +186,7 @@ public class GeoChatEgress {
             droppedTransport.incrementAndGet();
             return false;
         }
-
-        sent.incrementAndGet();
-        Log.debug("sent GeoChat from {} to '{}' ({} bytes, protocol v{})",
-            message.senderCallsign, LogSafe.text(message.chatroom), payload.length, version);
+        Log.debug("sent {} ({} bytes, protocol v{})", what, payload.length, version);
         return true;
     }
 

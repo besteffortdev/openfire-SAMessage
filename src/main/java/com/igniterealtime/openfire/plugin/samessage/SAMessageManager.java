@@ -6,26 +6,38 @@ import com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatIngress;
 import com.igniterealtime.openfire.plugin.samessage.bridge.LoopGuard;
 import com.igniterealtime.openfire.plugin.samessage.bridge.MeshContactBeacon;
 import com.igniterealtime.openfire.plugin.samessage.bridge.MeshPresenceBridge;
+import com.igniterealtime.openfire.plugin.samessage.bridge.MeshRetryQueue;
 import com.igniterealtime.openfire.plugin.samessage.bridge.MeshRosterGroup;
 import com.igniterealtime.openfire.plugin.samessage.bridge.MucInjector;
+import com.igniterealtime.openfire.plugin.samessage.bridge.XmppReadTracker;
 import com.igniterealtime.openfire.plugin.samessage.cot.CotEvent;
 import com.igniterealtime.openfire.plugin.samessage.cot.TakFrame;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContactRegistry;
 import com.igniterealtime.openfire.plugin.samessage.net.CotListener;
 import com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport;
 import com.igniterealtime.openfire.plugin.samessage.net.ProtocolNegotiator;
+import com.igniterealtime.openfire.plugin.samessage.net.SourceFilter;
 import com.igniterealtime.openfire.plugin.samessage.net.UnicastCotServer;
 import org.jivesoftware.openfire.XMPPServer;
 import org.jivesoftware.openfire.muc.MUCEventDispatcher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.xmpp.packet.JID;
+import org.xmpp.packet.Packet;
 
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * Owns the bridge's runtime and wires its parts together. Room bindings and the MUC listener start
@@ -44,6 +56,12 @@ public class SAMessageManager implements CotListener {
 
     /** How often announced XMPP users are re-beaconed; well inside the shortest allowed stale time. */
     private static final int CONTACT_BEACON_INTERVAL_SECONDS = 20;
+
+    /** How often messages awaiting a read receipt are checked for a due retransmit. */
+    private static final int RETRY_TICK_SECONDS = 5;
+
+    /** How often bounced deliveries to XMPP users are retried and old receipts forgotten. */
+    private static final int READ_SWEEP_SECONDS = 30;
 
     /** Hex digits of the domain hash in the gateway's own contact UID. */
     private static final int GATEWAY_UID_HASH_LENGTH = 12;
@@ -65,7 +83,16 @@ public class SAMessageManager implements CotListener {
     private UnicastCotServer unicast;
     private MeshPresenceBridge presenceBridge;
     private MucEventBridge mucListener;
+    private MeshRetryQueue retryQueue;
+    private XmppReadTracker readTracker;
     private ScheduledExecutorService scheduler;
+
+    /** The periodic tasks of the running transport, cancelled when it stops so a restart does not double them. */
+    private final List<ScheduledFuture<?>> periodicTasks = new ArrayList<>();
+
+    /** Senders whose CoT is dropped on arrival, before anything else sees it. */
+    private volatile SourceFilter ignoredSources = SourceFilter.NONE;
+    private final AtomicLong ignoredFrames = new AtomicLong();
 
     private volatile boolean transportRunning;
     private volatile String lastStartError;
@@ -80,6 +107,7 @@ public class SAMessageManager implements CotListener {
 
         loopGuard = new LoopGuard(SAMessageProperties.UID_PREFIX.getValue(),
             SAMessageProperties.FLOW_TAG.getValue());
+        configureIgnoredSources();
         contacts.setGraceSeconds(SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue());
 
         negotiator = new ProtocolNegotiator(ourContactUid());
@@ -95,15 +123,24 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.REMARKS_SOURCE_PREFIX.getValue(),
             SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue());
 
+        Consumer<Packet> router = packet -> XMPPServer.getInstance().getPacketRouter().route(packet);
+        retryQueue = new MeshRetryQueue(egress::retransmit, router, System::currentTimeMillis);
+        readTracker = new XmppReadTracker(egress::transmitReceipt, router, System::currentTimeMillis);
+        configureDelivery();
+        egress.setRetryQueue(retryQueue);
+        ingress.setRetryQueue(retryQueue);
+
         // ATAK answers a one-to-one message over TCP, to the endpoint our contact beacon advertises.
         unicast = new UnicastCotServer(this);
 
         contactBeacon = new MeshContactBeacon(transport, negotiator, egress, loopGuard);
         contactBeacon.setUnicastServer(unicast);
+        contactBeacon.setRoomOccupants(this::usersInBridgedRooms);
         configureContactBeacon();
 
         // Built before the component starts: a probe answered without it reports every contact as gone.
         directMessages = new DirectMessageBridge(contacts, egress, injector, rosterGroup, contactBeacon);
+        directMessages.setDeliveryAssurance(retryQueue, readTracker);
         ingress.setDirect(directMessages);
         egress.indexUsers();
 
@@ -114,6 +151,7 @@ public class SAMessageManager implements CotListener {
         startRosterSharing();
 
         presenceBridge = new MeshPresenceBridge(bindings, contacts, injector, rosterGroup);
+        rosterGroup.setFence(injector::withoutOccupant);
         contacts.addListener(presenceBridge);
 
         // Before the MUC listener, which runs its roster work on this thread rather than Openfire's.
@@ -123,7 +161,10 @@ public class SAMessageManager implements CotListener {
             return t;
         });
 
-        mucListener = new MucEventBridge(bindings, defaults, egress, presenceBridge, injector, scheduler);
+        configureFirstMessageDelay();
+
+        mucListener = new MucEventBridge(bindings, defaults, egress, presenceBridge, contactBeacon,
+            injector, scheduler);
         MUCEventDispatcher.addListener(mucListener);
 
         if (SAMessageProperties.ENABLED.getValue()) {
@@ -144,12 +185,14 @@ public class SAMessageManager implements CotListener {
     public void stop() {
         // The listener goes first so the withdrawals below do not re-enter it.
         if (mucListener != null) MUCEventDispatcher.removeListener(mucListener);
-        // Presence, then the roster group, then the occupants: the domain must still be ours to send from.
+        // Presence while the domain is still ours to send from, then the occupants, then the roster
+        // group: emptying the group while they are still in rooms can send Openfire's MUC into
+        // endless recursion (see MucInjector.withoutOccupant).
         stopStep("withdraw mesh presence", () -> {
             if (presenceBridge != null) presenceBridge.withdrawPresence();
         });
-        stopStep("empty the shared contact-list group", rosterGroup::stop);
         stopStep("withdraw mesh occupants from their rooms", injector::stop);
+        stopStep("empty the shared contact-list group", rosterGroup::stop);
         stopTransport();
         if (scheduler != null) {
             scheduler.shutdownNow();
@@ -222,12 +265,19 @@ public class SAMessageManager implements CotListener {
     /** Schedules the protocol announcement, the contact sweep and the contact beacon. */
     private void schedulePeriodicTasks() {
         int announceSeconds = SAMessageProperties.TAK_CONTROL_INTERVAL_SECONDS.getValue();
-        scheduler.scheduleWithFixedDelay(guarded("broadcast the TAK protocol announcement", this::announce),
-            2, announceSeconds, TimeUnit.SECONDS);
-        scheduler.scheduleWithFixedDelay(guarded("sweep expired mesh contacts", contacts::sweep),
-            SWEEP_INTERVAL_SECONDS, SWEEP_INTERVAL_SECONDS, TimeUnit.SECONDS);
-        scheduler.scheduleWithFixedDelay(guarded("beacon announced contacts onto the mesh", contactBeacon::beacon),
-            CONTACT_BEACON_INTERVAL_SECONDS, CONTACT_BEACON_INTERVAL_SECONDS, TimeUnit.SECONDS);
+        schedule("broadcast the TAK protocol announcement", this::announce, 2, announceSeconds);
+        schedule("sweep expired mesh contacts", contacts::sweep, SWEEP_INTERVAL_SECONDS, SWEEP_INTERVAL_SECONDS);
+        schedule("beacon announced contacts onto the mesh", contactBeacon::beacon,
+            CONTACT_BEACON_INTERVAL_SECONDS, CONTACT_BEACON_INTERVAL_SECONDS);
+        schedule("retransmit messages awaiting a read receipt", retryQueue::tick,
+            RETRY_TICK_SECONDS, RETRY_TICK_SECONDS);
+        schedule("redeliver returned messages to XMPP users", readTracker::sweep,
+            READ_SWEEP_SECONDS, READ_SWEEP_SECONDS);
+    }
+
+    private void schedule(String what, Runnable task, long initialSeconds, long periodSeconds) {
+        periodicTasks.add(scheduler.scheduleWithFixedDelay(guarded(what, task),
+            initialSeconds, periodSeconds, TimeUnit.SECONDS));
     }
 
     /**
@@ -238,10 +288,30 @@ public class SAMessageManager implements CotListener {
         return () -> {
             try {
                 task.run();
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | StackOverflowError e) {
+                // A stack overflow, unlike other Errors, leaves the thread sound; Openfire's MUC can
+                // recurse without end (see MucInjector.withoutOccupant).
                 Log.warn("could not {}; the bridge continues and will retry on the next run", what, e);
             }
         };
+    }
+
+    /**
+     * Applies the ignored-sender list, and removes contacts already heard from a sender on it, so they
+     * leave rosters and rooms now rather than when their beacons go stale.
+     */
+    private void configureIgnoredSources() {
+        SourceFilter filter = SourceFilter.parse(SAMessageProperties.IGNORED_SOURCES.getValue());
+        if (!filter.rejected().isEmpty()) {
+            Log.warn("ignoring entries in {} that are not an IP address or subnet: {}",
+                SAMessageProperties.IGNORED_SOURCES.getKey(), LogSafe.text(String.join(", ", filter.rejected())));
+        }
+        ignoredSources = filter;
+        if (filter.isEmpty()) return;
+        int removed = contacts.removeFrom(filter::matches);
+        if (removed > 0) {
+            Log.info("removed {} mesh contact(s) heard from now-ignored senders {}", removed, filter.entries());
+        }
     }
 
     /** Applies the announced-contact settings. */
@@ -254,11 +324,42 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.FLOW_TAG.getValue());
     }
 
+    /** Applies the hold on a user's first private message, which waits for their beacon to settle. */
+    private void configureFirstMessageDelay() {
+        directMessages.setFirstMessageDelay(scheduler, SAMessageProperties.FIRST_MESSAGE_DELAY_MILLIS.getValue());
+    }
+
+    /** Applies the receipt and retransmit settings. */
+    private void configureDelivery() {
+        retryQueue.configure(
+            SAMessageProperties.RETRY_UNTIL_READ.getValue(),
+            SAMessageProperties.RETRY_ROOM_MESSAGES.getValue(),
+            SAMessageProperties.RECEIPTS.getValue(),
+            SAMessageProperties.RETRY_INTERVAL_SECONDS.getValue(),
+            SAMessageProperties.RETRY_WINDOW_SECONDS.getValue());
+        readTracker.setEnabled(SAMessageProperties.RECEIPTS.getValue());
+    }
+
     /** Withdraws the announced contacts while there is still a socket to say so on, then stops the transport. */
     public synchronized void stopTransport() {
-        stopStep("withdraw announced mesh contacts", () -> {
-            if (contactBeacon != null) contactBeacon.withdrawAll();
-        });
+        stopTransport(true);
+    }
+
+    /**
+     * Stops the periodic tasks and the transport.
+     *
+     * @param withdraw whether announced contacts are withdrawn first; not when they will be back on air at once
+     */
+    private synchronized void stopTransport(boolean withdraw) {
+        for (ScheduledFuture<?> task : periodicTasks) {
+            task.cancel(false);
+        }
+        periodicTasks.clear();
+        if (withdraw) {
+            stopStep("withdraw announced mesh contacts", () -> {
+                if (contactBeacon != null) contactBeacon.withdrawAll();
+            });
+        }
         stopStep("stop the unicast CoT listener", () -> {
             if (unicast != null) unicast.stop();
         });
@@ -277,6 +378,7 @@ public class SAMessageManager implements CotListener {
         contacts.setGraceSeconds(SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue());
         loopGuard.configure(SAMessageProperties.UID_PREFIX.getValue(),
             SAMessageProperties.FLOW_TAG.getValue());
+        configureIgnoredSources();
         negotiator.setProtocolVersion(SAMessageProperties.PROTOCOL_VERSION.getValue());
         negotiator.setAnnounceIntervalSeconds(SAMessageProperties.TAK_CONTROL_INTERVAL_SECONDS.getValue());
         egress.configure(SAMessageProperties.UID_PREFIX.getValue(),
@@ -284,9 +386,18 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.REMARKS_SOURCE_PREFIX.getValue(),
             SAMessageProperties.EGRESS_MAX_PER_MINUTE.getValue());
         configureContactBeacon();
+        configureFirstMessageDelay();
+        configureDelivery();
 
-        stopTransport();
+        // A save that keeps users announced must not withdraw them: an operator mid-conversation
+        // would lose the contact, and with it the way to reply, until the user wrote again.
+        boolean staysAnnounced = SAMessageProperties.ENABLED.getValue()
+            && SAMessageProperties.MESH_PRESENCE.getValue();
+        stopTransport(!staysAnnounced);
         if (SAMessageProperties.ENABLED.getValue()) startTransport();
+        if (staysAnnounced && transportRunning) {
+            scheduler.execute(guarded("re-announce contacts after a restart", contactBeacon::beacon));
+        }
         presenceBridge.syncAll();
     }
 
@@ -306,13 +417,18 @@ public class SAMessageManager implements CotListener {
 
     @Override
     public void onCot(MulticastTransport.Channel channel, TakFrame.Decoded frame, InetAddress source) {
+        // First, so an ignored sender cannot sway the protocol version either.
+        if (ignoredSources.matches(source)) {
+            ignoredFrames.incrementAndGet();
+            return;
+        }
         negotiator.observe(frame);
 
         CotEvent event = frame.event();
         if (event == null) return;                    // a standalone version announcement
 
         if (channel == MulticastTransport.Channel.SA && event.isSituationalAwareness()) {
-            if (!loopGuard.isOwnTraffic(event)) contacts.observe(event);
+            if (!loopGuard.isOwnTraffic(event)) contacts.observe(event, source);
             return;
         }
         // Chat arriving on the SA group is still relayed: some setups use one group for both.
@@ -342,11 +458,44 @@ public class SAMessageManager implements CotListener {
         return lastStartError;
     }
 
+    /** The ignored senders in effect, entries the setting could not parse, and how many frames were dropped. */
+    public IgnoredSourceStats ignoredSourceStats() {
+        SourceFilter filter = ignoredSources;
+        return new IgnoredSourceStats(filter.entries(), filter.rejected(), ignoredFrames.get());
+    }
+
+    public record IgnoredSourceStats(List<String> entries, List<String> rejected, long framesIgnored) {
+    }
+
     /** Announced-contact counters for the admin console. */
     public MeshContactBeacon.Stats contactBeaconStats() {
         return contactBeacon == null
-            ? new MeshContactBeacon.Stats(false, 0, "", null, 0, 0)
+            ? new MeshContactBeacon.Stats(false, 0, 0, "", null, 0, 0)
             : contactBeacon.stats();
+    }
+
+    /** Announces or withdraws room occupants now, after a binding changed, rather than at the next sweep. */
+    public void syncRoomPresence() {
+        if (contactBeacon != null) contactBeacon.syncRooms();
+    }
+
+    /** This server's users in every room that relays onto the mesh: the room-presence beacon's source. */
+    private Set<JID> usersInBridgedRooms() {
+        Set<JID> users = new HashSet<>();
+        for (RoomBinding binding : bindings.all()) {
+            if (binding.egressActive()) users.addAll(injector.localUsersIn(binding.roomJid));
+        }
+        return users;
+    }
+
+    /** Retransmit counters for the admin console. */
+    public MeshRetryQueue.Stats retryStats() {
+        return retryQueue == null ? new MeshRetryQueue.Stats(0, 0, 0, 0, 0) : retryQueue.stats();
+    }
+
+    /** Receipt counters for messages delivered to XMPP users, for the admin console. */
+    public XmppReadTracker.Stats readStats() {
+        return readTracker == null ? new XmppReadTracker.Stats(0, 0, 0, 0, 0, 0) : readTracker.stats();
     }
 
     /** Unicast listener counters for the admin console. */

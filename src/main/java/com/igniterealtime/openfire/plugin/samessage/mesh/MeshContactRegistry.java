@@ -6,6 +6,7 @@ import org.dom4j.Element;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -15,6 +16,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * Tracks who is on the mesh, built passively from situational-awareness beacons and chat. A contact
@@ -62,6 +64,16 @@ public class MeshContactRegistry {
      * @return the contact, or null if the event was not usable or the registry is full
      */
     public MeshContact observe(CotEvent event) {
+        return observe(event, null);
+    }
+
+    /**
+     * Folds a situational-awareness event into the roster, remembering which host sent it.
+     *
+     * @param source the sending host, or null if unknown
+     * @return the contact, or null if the event was not usable or the registry is full
+     */
+    public MeshContact observe(CotEvent event, InetAddress source) {
         if (event == null || !event.isSituationalAwareness()) return null;
         if (event.uid == null || event.uid.isBlank()) return null;
 
@@ -80,6 +92,7 @@ public class MeshContactRegistry {
             contact.expiresAt = expiresAt;
             contact.lat = event.lat;
             contact.lon = event.lon;
+            if (source != null) contact.source = source;
         });
     }
 
@@ -161,6 +174,26 @@ public class MeshContactRegistry {
         if (contacts.size() < MAX_CONTACTS && atCapacity.compareAndSet(true, false)) {
             Log.info("mesh contacts are below the limit of {} again; new contacts are accepted", MAX_CONTACTS);
         }
+    }
+
+    /**
+     * Removes at once every contact whose last beacon came from a host the test matches, as if each
+     * had expired, so newly ignored senders leave the rosters without waiting out their stale time.
+     *
+     * @return how many contacts were removed
+     */
+    public int removeFrom(Predicate<InetAddress> sourceTest) {
+        int removed = 0;
+        for (MeshContact contact : new ArrayList<>(contacts.values())) {
+            InetAddress source = contact.source;
+            if (source == null || !sourceTest.test(source)) continue;
+            if (contacts.remove(contact.uid, contact)) {
+                removed++;
+                Log.debug("mesh contact removed, its sender is now ignored: {}", contact);
+                notifyListeners("expiry", contact, l -> l.onContactExpired(contact));
+            }
+        }
+        return removed;
     }
 
     public MeshContact get(String uid) {

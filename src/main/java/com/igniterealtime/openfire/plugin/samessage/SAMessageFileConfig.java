@@ -1,5 +1,6 @@
 package com.igniterealtime.openfire.plugin.samessage;
 
+import com.igniterealtime.openfire.plugin.samessage.net.SourceFilter;
 import org.dom4j.Document;
 import org.dom4j.DocumentException;
 import org.dom4j.Element;
@@ -44,6 +45,9 @@ public class SAMessageFileConfig {
     private static final Predicate<String> LABEL = v -> v.matches("[A-Za-z0-9][A-Za-z0-9-]*");
 
     private static final Predicate<String> NOT_EMPTY = v -> !v.isEmpty();
+
+    /** Sender addresses and subnets, every entry parseable; empty ignores no one. */
+    private static final Predicate<String> SOURCES = v -> SourceFilter.parse(v).rejected().isEmpty();
 
     private static final Predicate<String> PROTOCOL =
         v -> v.equalsIgnoreCase("auto") || v.equals("0") || v.equals("1");
@@ -122,7 +126,8 @@ public class SAMessageFileConfig {
             + applyMesh(root.element("mesh"), warnings)
             + applyBehaviour(root.element("behaviour"), warnings)
             + applyRoster(root.element("roster"), warnings)
-            + applyPresence(root.element("presence"), warnings);
+            + applyPresence(root.element("presence"), warnings)
+            + applyDelivery(root.element("delivery"), warnings);
 
         int rules = applyDefaults(manager, root.element("defaults"), warnings);
 
@@ -153,7 +158,7 @@ public class SAMessageFileConfig {
         return result;
     }
 
-    /** {@code <mesh>}: interface, TTL, loopback and subdomain, and the three sockets' groups and ports. */
+    /** {@code <mesh>}: interface, TTL, loopback, subdomain and ignored senders, and the three sockets' groups and ports. */
     private int applyMesh(Element mesh, List<String> warnings) {
         if (mesh == null) return 0;
 
@@ -162,7 +167,9 @@ public class SAMessageFileConfig {
             + applyInt(mesh, "ttl", SAMessageProperties.TTL, warnings)
             + applyBool(mesh, "loopback", SAMessageProperties.LOOPBACK, warnings)
             + applyString(mesh, "subdomain", SAMessageProperties.MESH_SUBDOMAIN, LABEL,
-                "a single name such as 'mesh'", warnings);
+                "a single name such as 'mesh'", warnings)
+            + applyString(mesh, "ignoredSources", SAMessageProperties.IGNORED_SOURCES, SOURCES,
+                "IP addresses or subnets such as '203.0.113.5, 198.51.100.0/24'", warnings);
 
         Element sa = mesh.element("sa");
         if (sa != null) {
@@ -188,13 +195,27 @@ public class SAMessageFileConfig {
         if (presence == null) return 0;
 
         return applyBool(presence, "announce", SAMessageProperties.MESH_PRESENCE, warnings)
+            + applyBool(presence, "rooms", SAMessageProperties.MESH_PRESENCE_ROOMS, warnings)
             + applyTeam(presence, warnings)
             + applyString(presence, "role", SAMessageProperties.MESH_ROLE, NOT_EMPTY,
                 "a non-empty role", warnings)
             + applyInt(presence, "staleSeconds",
                 SAMessageProperties.MESH_CONTACT_STALE_SECONDS, warnings)
             + applyInt(presence, "activeTtlSeconds",
-                SAMessageProperties.MESH_ACTIVE_TTL_SECONDS, warnings);
+                SAMessageProperties.MESH_ACTIVE_TTL_SECONDS, warnings)
+            + applyInt(presence, "firstMessageDelayMillis",
+                SAMessageProperties.FIRST_MESSAGE_DELAY_MILLIS, warnings);
+    }
+
+    /** {@code <delivery>}: receipts, and retransmitting messages until the mesh has read them. */
+    private int applyDelivery(Element delivery, List<String> warnings) {
+        if (delivery == null) return 0;
+
+        return applyBool(delivery, "receipts", SAMessageProperties.RECEIPTS, warnings)
+            + applyBool(delivery, "retryUntilRead", SAMessageProperties.RETRY_UNTIL_READ, warnings)
+            + applyBool(delivery, "retryRooms", SAMessageProperties.RETRY_ROOM_MESSAGES, warnings)
+            + applyInt(delivery, "retryIntervalSeconds", SAMessageProperties.RETRY_INTERVAL_SECONDS, warnings)
+            + applyInt(delivery, "retryWindowSeconds", SAMessageProperties.RETRY_WINDOW_SECONDS, warnings);
     }
 
     /**

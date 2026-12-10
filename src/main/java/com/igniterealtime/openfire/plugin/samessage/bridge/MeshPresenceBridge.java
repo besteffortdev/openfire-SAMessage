@@ -35,19 +35,23 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
         this.roster = roster;
     }
 
+    /**
+     * Shares the contact on the roster before it joins any room: changing the group of a room
+     * occupant can send Openfire's MUC into endless recursion (see {@link MucInjector#withoutOccupant}).
+     */
     @Override
     public void onContactAppeared(MeshContact contact) {
+        share(contact);
         for (RoomBinding binding : bindings.all()) {
             if (showsTeam(binding, contact.team)) {
                 injector.announce(binding.roomJid, contact.uid, contact.displayName(), statusOf(contact));
             }
         }
-        share(contact);
     }
 
     /**
-     * A callsign or team change. A rename changes the contact's address, so the old one is withdrawn
-     * under the previous callsign before the new one is announced.
+     * A callsign or team change. A rename changes the contact's address, so the old one leaves the
+     * rooms, then the roster swaps addresses while the contact is in no room, then the new one joins.
      */
     @Override
     public void onContactUpdated(MeshContact contact, String previousCallsign, String previousTeam) {
@@ -63,12 +67,9 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
                 // Re-tasked to another team: they leave this room's roster.
                 injector.leave(binding.roomJid, contact.uid, contact.displayName());
             }
-            if (showsNow) {
-                injector.announce(binding.roomJid, contact.uid, contact.displayName(), statusOf(contact));
-            }
         }
 
-        // The same on the roster: the old address goes first, or the contact shows under both names.
+        // The old address goes first, or the contact shows under both names.
         if (renamed) {
             JID previous = injector.jidFor(contact.uid, previousCallsign);
             if (previous != null) {
@@ -77,6 +78,12 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
             }
         }
         share(contact);
+
+        for (RoomBinding binding : bindings.all()) {
+            if (showsTeam(binding, contact.team)) {
+                injector.announce(binding.roomJid, contact.uid, contact.displayName(), statusOf(contact));
+            }
+        }
     }
 
     @Override

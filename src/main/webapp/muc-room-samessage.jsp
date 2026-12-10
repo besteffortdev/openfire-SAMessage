@@ -35,6 +35,7 @@
             try {
                 manager.getPresenceBridge().withdrawAllFrom(roomJid);
                 manager.getBindings().remove(roomJid);
+                manager.syncRoomPresence();
                 successMessage = "This room is no longer bridged to ATAK.";
             } catch (RuntimeException e) {
                 errorMessage = failure("remove the bridge for this room", e);
@@ -59,6 +60,7 @@
                     manager.getBindings().save(edited);
                     // Reconciles both ways, so contacts that no longer belong leave as others join.
                     manager.getPresenceBridge().syncRoom(roomJid);
+                    manager.syncRoomPresence();
                     successMessage = "Settings saved.";
                 } catch (RuntimeException e) {
                     errorMessage = failure("save the bridge settings for this room", e);

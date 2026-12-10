@@ -202,6 +202,51 @@
     That is faithful, because GeoChat addresses by callsign and would deliver to both of them anyway.
 </p>
 
+<p>
+    <strong>Announcing users in bridged rooms.</strong> With <em>Also announce users while they are
+    in a bridged room</em> ticked as well, a user of this server who joins a room that relays onto
+    the mesh is beaconed at once, so operators see who is in the room before anyone speaks and can
+    open a private chat with them. They are withdrawn as soon as they leave the last such room,
+    unless a private conversation still holds them. The beacon goes out in the same format as
+    everything else the bridge sends: protobuf when every client heard on the mesh supports it,
+    XML otherwise.
+</p>
+
+<p>
+    <strong>Receipts and retransmits.</strong> A radio link loses packets, so one-to-one chat is
+    acknowledged end to end, as GeoChat itself does on the mesh. Both are on by default, under
+    <em>Delivery</em> on the settings page:
+</p>
+
+<ul>
+    <li><strong>To an operator:</strong> the message is sent again, unchanged, until the operator's
+        read receipt arrives &mdash; first after 20 seconds, then at a doubling interval up to five
+        minutes, giving up after 30 minutes. The sender's client shows the operator's delivered and
+        read receipts as ticks.</li>
+    <li><strong>From an operator:</strong> the operator is told the message was delivered only when
+        the user's client confirms receiving it, and read only when the client reports it displayed.
+        A user who is offline gets the message when they next connect.</li>
+    <li><strong>Room messages</strong> are not retransmitted unless you tick <em>Room messages
+        too</em>: GeoChat clients are not known to send receipts for team or All Chat Rooms
+        messages, so each would be resent for the whole window.</li>
+</ul>
+
+<p>
+    How ATAK itself formats and answers receipts has not yet been confirmed on a live client; see
+    the project README for what to check.
+</p>
+
+<h2>Ignoring a TAK Server</h2>
+
+<p>
+    A TAK Server relaying its users onto the mesh sends everything from its own address. Put that
+    address in <em>Ignore CoT from</em> on the <em>ATAK Bridge</em> settings page to drop all of it:
+    beacons, chat, receipts and protocol announcements. Entries are IP addresses or subnets
+    (<code>192.0.2.15, 192.0.2.0/24, fd00::/8</code>), never host names. On save, contacts already
+    heard from those addresses are removed at once. It filters by sender address, so a genuine
+    operator transmitting from the same address is ignored too.
+</p>
+
 <h2>Configuring from a file</h2>
 
 <p>
@@ -214,7 +259,8 @@
 <pre>
 &lt;jive&gt;
   &lt;samessage enabled="true"&gt;
-    &lt;mesh interface="eth1" ttl="8" loopback="false" subdomain="mesh"&gt;
+    &lt;mesh interface="eth1" ttl="8" loopback="false" subdomain="mesh"
+          ignoredSources="192.0.2.15"&gt;
       &lt;sa group="239.2.3.1" port="6969"/&gt;
       &lt;geochat group="224.10.10.1" port="17012"/&gt;
       &lt;unicast port="4242"/&gt;
@@ -224,8 +270,10 @@
                remarksSource="BAO.F.ATAK"/&gt;
     &lt;roster sharing="true" group="ATAK Mesh" visibleTo="Ops,Field" directMessages="true"
             nicknameSuffix="-mesh"/&gt;
-    &lt;presence announce="true" team="White" role="Team Member"
-              staleSeconds="180" activeTtlSeconds="900"/&gt;
+    &lt;presence announce="true" rooms="false" team="White" role="Team Member"
+              staleSeconds="180" activeTtlSeconds="900" firstMessageDelayMillis="200"/&gt;
+    &lt;delivery receipts="true" retryUntilRead="true" retryRooms="false"
+              retryIntervalSeconds="20" retryWindowSeconds="1800"/&gt;
     &lt;defaults direction="BOTH" occupants="true"&gt;
       &lt;rule pattern="cyan-*" chatroom="Cyan"/&gt;
       &lt;rule pattern="mesh-*" chatroom="All Chat Rooms"/&gt;

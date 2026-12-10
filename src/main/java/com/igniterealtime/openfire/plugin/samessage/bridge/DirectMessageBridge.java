@@ -10,13 +10,22 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.xmpp.packet.JID;
 import org.xmpp.packet.Message;
+import org.xmpp.packet.PacketError;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * One-to-one chat between XMPP users and mesh operators. Outbound messages go out as directed
  * GeoChat; an operator's reply arrives over TCP through the unicast listener, which works only once
- * {@link MeshContactBeacon} has announced the XMPP user as an ATAK contact.
+ * {@link MeshContactBeacon} has announced the XMPP user as an ATAK contact. Receipts in both
+ * directions go through {@link MeshRetryQueue} and {@link XmppReadTracker} when they are set.
  */
 public class DirectMessageBridge implements MeshDirectory {
 
@@ -27,6 +36,20 @@ public class DirectMessageBridge implements MeshDirectory {
     private final MucInjector injector;
     private final MeshRosterGroup roster;
     private final MeshContactBeacon beacon;
+
+    private volatile MeshRetryQueue retries;
+    private volatile XmppReadTracker reads;
+
+    /** Runs messages held back behind a first beacon; null sends everything at once. */
+    private volatile ScheduledExecutorService scheduler;
+    private volatile long firstMessageDelayMillis;
+
+    /**
+     * Messages held back behind a newly announced user's beacon, in the order they were sent, per
+     * user. Guarded by itself. One scheduled task drains each queue, so the scheduler's ordering of
+     * separate timers, which rounding can invert, never decides the order on the air.
+     */
+    private final Map<JID, List<Runnable>> holding = new HashMap<>();
 
     private final AtomicLong toMesh = new AtomicLong();
     private final AtomicLong toXmpp = new AtomicLong();
@@ -43,10 +66,37 @@ public class DirectMessageBridge implements MeshDirectory {
     }
 
     /**
+     * Holds a user's messages back for a while after the beacon that first announces them, so the
+     * operator's client has made the contact before the message arrives: WinTAK received a message
+     * sent hard on the heels of the beacon but did not notify the operator of it.
+     *
+     * @param scheduler runs the held messages, in order; null sends at once
+     * @param delayMillis how long after the beacon; 0 sends at once
+     */
+    public void setFirstMessageDelay(ScheduledExecutorService scheduler, long delayMillis) {
+        this.scheduler = scheduler;
+        this.firstMessageDelayMillis = Math.max(0, delayMillis);
+        // A queue whose drain was scheduled on a previous, now stopped, scheduler would hold its
+        // user's messages forever; send what it has rather than lose it.
+        List<JID> orphaned;
+        synchronized (holding) {
+            orphaned = new ArrayList<>(holding.keySet());
+        }
+        orphaned.forEach(this::release);
+    }
+
+    /**
      * The operator behind {@code <callsign>@mesh.<domain>}, matched on the JID node recomputed from
      * each contact, since the node is a lossy rendering of the callsign. A resource, when present,
      * picks between operators who share a callsign; otherwise the first match wins.
      */
+
+    /** Wires up delivery assurance; either may be null, which leaves that direction as plain delivery. */
+    public void setDeliveryAssurance(MeshRetryQueue retries, XmppReadTracker reads) {
+        this.retries = retries;
+        this.reads = reads;
+    }
+
     @Override
     public MeshContact lookup(JID meshJid) {
         if (meshJid == null || meshJid.getNode() == null) return null;
@@ -83,17 +133,126 @@ public class DirectMessageBridge implements MeshDirectory {
 
     @Override
     public boolean sendDirect(JID sender, MeshContact recipient, String body) {
+        return send(sender, recipient, body, null);
+    }
+
+    @Override
+    public boolean sendDirect(MeshContact recipient, Message message) {
+        return send(message.getFrom(), recipient, message.getBody(), message);
+    }
+
+    /**
+     * Announces the sender, then transmits, at once or after the first-message delay. A held message
+     * counts as sent; if it then fails, the stanza, when there is one, is returned to its sender.
+     */
+    private boolean send(JID sender, MeshContact recipient, String body, Message stanza) {
         if (recipient == null) return false;
 
-        // Announce the sender first: ATAK discards a private message from a UID it has never seen beacon.
-        if (beacon != null) beacon.markActive(sender);
+        if (hold(sender, () -> sendHeld(sender, recipient, body, stanza))) return true;
+        return transmitAndTrack(sender, recipient, body, stanza);
+    }
 
-        boolean sent = egress.sendDirect(sender, recipient.uid, recipient.displayName(), body);
-        if (sent) {
+    /** Sends a message that was held back, returning it to its sender if it cannot go. */
+    private void sendHeld(JID sender, MeshContact recipient, String body, Message stanza) {
+        try {
+            if (transmitAndTrack(sender, recipient, body, stanza) || stanza == null) return;
+            XMPPServer.getInstance().getPacketRouter().route(MeshComponent.bounceOf(stanza,
+                PacketError.Condition.resource_constraint, "the message could not be transmitted on the mesh"));
+        } catch (RuntimeException e) {
+            // A one-shot task: an exception would vanish into its future unseen.
+            Log.warn("could not send a held message from {} to the mesh", sender, e);
+        }
+    }
+
+    /**
+     * Announces the sender, since ATAK discards a private message from a UID it has never seen
+     * beacon, and holds the message back if that beacon only just went out, or if earlier messages
+     * from the same user are still held.
+     *
+     * @return true if the message was queued; false to send it at once
+     */
+    private boolean hold(JID sender, Runnable send) {
+        if (beacon == null || sender == null) return false;
+        JID bare = sender.asBareJID();
+        synchronized (holding) {
+            // Under the lock, so a second message cannot slip out ahead of a first still being held.
+            boolean beaconedNow = beacon.markActive(bare);
+            List<Runnable> queue = holding.get(bare);
+            if (queue != null) {
+                queue.add(send);
+                return true;
+            }
+            ScheduledExecutorService held = scheduler;
+            long delay = firstMessageDelayMillis;
+            if (!beaconedNow || delay <= 0 || held == null) return false;
+            try {
+                held.schedule(() -> release(bare), delay, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException e) {
+                // The bridge is stopping: better sent now than lost.
+                Log.debug("could not hold a first message back; sending it at once", e);
+                return false;
+            }
+            queue = new ArrayList<>();
+            queue.add(send);
+            holding.put(bare, queue);
+            return true;
+        }
+    }
+
+    /**
+     * Sends a user's held messages in order. The queue stays in place until it is empty, so a
+     * message sent meanwhile joins its end and cannot overtake the ones still waiting.
+     */
+    private void release(JID bare) {
+        while (true) {
+            Runnable next;
+            synchronized (holding) {
+                List<Runnable> queue = holding.get(bare);
+                if (queue == null) return;
+                if (queue.isEmpty()) {
+                    holding.remove(bare);
+                    return;
+                }
+                next = queue.remove(0);
+            }
+            next.run();
+        }
+    }
+
+    /** Transmits now and tracks the message for retransmission; false if it could not be sent. */
+    private boolean transmitAndTrack(JID sender, MeshContact recipient, String body, Message stanza) {
+        GeoChatMessage sent = transmit(sender, recipient, body);
+        if (sent == null) return false;
+        MeshRetryQueue queue = retries;
+        if (queue != null && stanza != null) queue.trackDirect(sent, MeshRetryQueue.Origin.of(stanza));
+        return true;
+    }
+
+    private GeoChatMessage transmit(JID sender, MeshContact recipient, String body) {
+        GeoChatMessage sent = egress.sendDirectMessage(sender, recipient.uid, recipient.displayName(), body);
+        if (sent != null) {
             toMesh.incrementAndGet();
             Log.debug("carried a direct message from {} to {}", sender, LogSafe.text(recipient.displayName()));
         }
         return sent;
+    }
+
+    @Override
+    public boolean userAcknowledged(Message ack) {
+        XmppReadTracker tracker = reads;
+        return tracker != null && tracker.onUserAck(ack);
+    }
+
+    @Override
+    public boolean deliveryFailed(Message error) {
+        XmppReadTracker tracker = reads;
+        return tracker != null && tracker.onBounce(error);
+    }
+
+    /** Answers an operator's retransmit of a message already delivered; true if it was one. */
+    public boolean repeated(GeoChatMessage message) {
+        XmppReadTracker tracker = reads;
+        return tracker != null && tracker.isEnabled() && tracker.repeated(message);
     }
 
     /**
@@ -120,7 +279,16 @@ public class DirectMessageBridge implements MeshDirectory {
         chat.setFrom(from);
         chat.setTo(recipient);
         chat.setBody(message.text);
-        XMPPServer.getInstance().getPacketRouter().route(chat);
+
+        XmppReadTracker tracker = reads;
+        if (tracker != null && tracker.isEnabled()) {
+            String callsign = GeoChatEgress.callsignFor(recipient);
+            if (!tracker.deliver(message, chat, egress.uidFor(recipient, callsign), callsign)) {
+                return false;       // a retransmit of a message the user already has
+            }
+        } else {
+            XMPPServer.getInstance().getPacketRouter().route(chat);
+        }
 
         // The recipient is in a conversation, so keep them announced for the operator's next reply.
         if (beacon != null) beacon.markActive(recipient);

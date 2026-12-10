@@ -242,8 +242,9 @@ public class UnicastCotServer {
                 : MulticastTransport.Channel.CHAT;
         try {
             listener.onCot(channel, frame, source);
-        } catch (RuntimeException e) {
-            // A listener fault ends neither this connection nor its worker thread.
+        } catch (RuntimeException | StackOverflowError e) {
+            // A listener fault ends neither this connection nor its worker thread. A stack overflow,
+            // unlike other Errors, leaves the thread sound, so it is caught by name.
             Log.warn("listener failed handling CoT from {}", source, e);
         }
     }

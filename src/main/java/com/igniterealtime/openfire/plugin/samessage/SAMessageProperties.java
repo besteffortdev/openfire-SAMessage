@@ -39,6 +39,13 @@ public final class SAMessageProperties {
     public static final SystemProperty<Integer> CHAT_PORT =
         intProp("plugin.samessage.chat.port", 17012, 1, 65535);
 
+    /**
+     * Senders whose CoT is ignored: IP addresses or subnets ({@code 203.0.113.5, 198.51.100.0/24}), such
+     * as a TAK Server relaying its own users onto the mesh. Empty ignores no one.
+     */
+    public static final SystemProperty<String> IGNORED_SOURCES =
+        stringProp("plugin.samessage.ignoredSources", "");
+
     /** Router hops a transmitted datagram may cross; 1 confines traffic to the local segment. */
     public static final SystemProperty<Integer> TTL =
         intProp("plugin.samessage.multicast.ttl", 8, 1, 255);
@@ -83,6 +90,30 @@ public final class SAMessageProperties {
     public static final SystemProperty<Boolean> MESH_PRESENCE =
         boolProp("plugin.samessage.meshPresence", false);
 
+    /** Whether this server's users in a bridged room are announced too, for as long as they are in it. */
+    public static final SystemProperty<Boolean> MESH_PRESENCE_ROOMS =
+        boolProp("plugin.samessage.meshPresenceRooms", false);
+
+    /** Whether GeoChat delivery and read receipts are bridged to and from XMPP receipts and chat markers. */
+    public static final SystemProperty<Boolean> RECEIPTS =
+        boolProp("plugin.samessage.receipts", true);
+
+    /** Whether one-to-one messages to the mesh are retransmitted until the operator's read receipt arrives. */
+    public static final SystemProperty<Boolean> RETRY_UNTIL_READ =
+        boolProp("plugin.samessage.retryUntilRead", true);
+
+    /** Whether room messages are retransmitted too, until anyone's read receipt arrives. */
+    public static final SystemProperty<Boolean> RETRY_ROOM_MESSAGES =
+        boolProp("plugin.samessage.retryRoomMessages", false);
+
+    /** Wait before the first retransmit; it doubles after each one, up to five minutes. */
+    public static final SystemProperty<Integer> RETRY_INTERVAL_SECONDS =
+        intProp("plugin.samessage.retryIntervalSeconds", 20, 5, 600);
+
+    /** How long a message is retransmitted for before the bridge gives up on its read receipt. */
+    public static final SystemProperty<Integer> RETRY_WINDOW_SECONDS =
+        intProp("plugin.samessage.retryWindowSeconds", 1800, 60, 86400);
+
     /** ATAK team the announced users join; must be one of ATAK's fixed palette. */
     public static final SystemProperty<String> MESH_TEAM =
         stringProp("plugin.samessage.meshTeam", "White");
@@ -98,6 +129,13 @@ public final class SAMessageProperties {
     /** How long an announced contact stays valid before ATAK expires it. */
     public static final SystemProperty<Integer> MESH_CONTACT_STALE_SECONDS =
         intProp("plugin.samessage.meshContactStaleSeconds", 180, 30, 3600);
+
+    /**
+     * How long a user's first private message waits after the beacon that announces them, so the
+     * client has made the contact before the message arrives; WinTAK did not notify otherwise. 0 sends at once.
+     */
+    public static final SystemProperty<Integer> FIRST_MESSAGE_DELAY_MILLIS =
+        intProp("plugin.samessage.firstMessageDelayMillis", 200, 0, 5000);
 
     /** How long after their last private message a user keeps being announced. */
     public static final SystemProperty<Integer> MESH_ACTIVE_TTL_SECONDS =

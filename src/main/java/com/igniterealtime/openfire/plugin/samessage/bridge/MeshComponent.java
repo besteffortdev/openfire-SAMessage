@@ -342,18 +342,27 @@ public class MeshComponent implements Component {
 
     /**
      * Carries a private message to the operator behind the address. Groupchat is a room echoing its
-     * own traffic, and an empty body is a typing notification or receipt; both are dropped.
+     * own traffic and is dropped. An error is a delivery we made coming back, and an empty body is a
+     * receipt, chat marker or typing notification; neither may be sent onto the radio as a message.
      */
     private void handleMessage(Message message) {
         if (message.getType() == Message.Type.groupchat) return;
 
-        String body = message.getBody();
-        if (body == null || body.isBlank()) return;
+        MeshDirectory d = directory;
+        if (message.getType() == Message.Type.error) {
+            if (d != null) d.deliveryFailed(message);
+            return;
+        }
 
         JID sender = message.getFrom();
         JID contactJid = message.getTo();
-        MeshDirectory d = directory;
         if (sender == null || !addressesAContact(contactJid)) return;
+
+        String body = message.getBody();
+        if (body == null || body.isBlank()) {
+            if (d != null) d.userAcknowledged(message);
+            return;
+        }
 
         if (d == null || !d.directMessagesEnabled()) {
             bounce(message, PacketError.Condition.service_unavailable,
@@ -367,7 +376,7 @@ public class MeshComponent implements Component {
                 "that operator is not on the air");
             return;
         }
-        if (!d.sendDirect(sender, contact, body)) {
+        if (!d.sendDirect(contact, message)) {
             bounce(message, PacketError.Condition.resource_constraint,
                 "the message could not be transmitted on the mesh");
         }
@@ -375,13 +384,18 @@ public class MeshComponent implements Component {
 
     /** Returns a message to its sender as an error, so it does not silently vanish. */
     private void bounce(Message message, PacketError.Condition condition, String reason) {
+        send(bounceOf(message, condition, reason));
+        Log.debug("bounced a message to {}: {}", message.getTo(), reason);
+    }
+
+    /** The error that returns a message to its sender. */
+    static Message bounceOf(Message message, PacketError.Condition condition, String reason) {
         Message error = message.createCopy();
         error.setTo(message.getFrom());
         error.setFrom(message.getTo());
         error.setError(condition);
         error.getError().setText(reason);
-        send(error);
-        Log.debug("bounced a message to {}: {}", message.getTo(), reason);
+        return error;
     }
 
     private static void send(Packet packet) {

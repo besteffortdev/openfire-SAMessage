@@ -168,11 +168,16 @@ public class MulticastTransport {
         }
     }
 
-    /** Hands a frame to the listener; a listener fault must not end the only thread reading this group. */
+    /**
+     * Hands a frame to the listener; a listener fault must not end the only thread reading this group.
+     * A stack overflow is caught by name, as in {@link #decode}: Openfire's MUC once recursed without
+     * end under the listener, and the escaping error ended this thread, so the group went unread and
+     * every contact on it vanished for good.
+     */
     private void deliver(Endpoint ep, TakFrame.Decoded frame, InetAddress source) {
         try {
             listener.onCot(ep.channel, frame, source);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | StackOverflowError e) {
             Log.warn("{}: listener failed handling a datagram from {}", ep.channel, source, e);
         }
     }

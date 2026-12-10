@@ -47,6 +47,7 @@
             setNumber(request, "chatPort", SAMessageProperties.CHAT_PORT);
             setNumber(request, "ttl", SAMessageProperties.TTL);
             setFlag(request, "loopback", SAMessageProperties.LOOPBACK);
+            setText(request, "ignoredSources", SAMessageProperties.IGNORED_SOURCES);
             setText(request, "protocol", SAMessageProperties.PROTOCOL_VERSION);
             setNumber(request, "egressRate", SAMessageProperties.EGRESS_MAX_PER_MINUTE);
             setNumber(request, "grace", SAMessageProperties.CONTACT_STALE_GRACE_SECONDS);
@@ -55,6 +56,12 @@
             setText(request, "rosterVisibleTo", SAMessageProperties.ROSTER_VISIBLE_TO);
             setFlag(request, "directMessages", SAMessageProperties.DIRECT_MESSAGES);
             setFlag(request, "meshPresence", SAMessageProperties.MESH_PRESENCE);
+            setFlag(request, "meshPresenceRooms", SAMessageProperties.MESH_PRESENCE_ROOMS);
+            setFlag(request, "receipts", SAMessageProperties.RECEIPTS);
+            setFlag(request, "retryUntilRead", SAMessageProperties.RETRY_UNTIL_READ);
+            setFlag(request, "retryRooms", SAMessageProperties.RETRY_ROOM_MESSAGES);
+            setNumber(request, "retryInterval", SAMessageProperties.RETRY_INTERVAL_SECONDS);
+            setNumber(request, "retryWindow", SAMessageProperties.RETRY_WINDOW_SECONDS);
             setText(request, "meshTeam", SAMessageProperties.MESH_TEAM);
             // Not stripped, so " (mesh)" can be written; empty means the callsign alone.
             SAMessageProperties.MESH_NICKNAME_SUFFIX.setValue(
@@ -393,6 +400,32 @@
                     </span>
                 </td>
             </tr>
+            <%
+                SAMessageManager.IgnoredSourceStats ignored = manager.ignoredSourceStats();
+            %>
+            <tr>
+                <td nowrap><label for="ignoredSources">Ignore CoT from:</label></td>
+                <td>
+                    <input type="text" name="ignoredSources" id="ignoredSources" size="50"
+                           value="<%= StringUtils.escapeForXML(SAMessageProperties.IGNORED_SOURCES.getValue()) %>">
+                    <br>
+                    <span class="jive-description">
+                        IP addresses or subnets, separated by commas, e.g. <code>203.0.113.5, 198.51.100.0/24</code>.
+                        Everything they send is dropped: contacts, chat, receipts. Use it for a TAK Server
+                        relaying its users onto the mesh. Contacts already heard from them are removed on save.
+                        <% if (!ignored.entries().isEmpty()) { %>
+                            <br>Ignoring <%= StringUtils.escapeHTMLTags(String.join(", ", ignored.entries())) %>:
+                            <%= ignored.framesIgnored() %> message(s) dropped since the plugin started.
+                        <% } %>
+                    </span>
+                    <% if (!ignored.rejected().isEmpty()) { %>
+                        <br><span style="color:#a00">
+                            Not an IP address or subnet, so not applied:
+                            <%= StringUtils.escapeHTMLTags(String.join(", ", ignored.rejected())) %>
+                        </span>
+                    <% } %>
+                </td>
+            </tr>
         </table>
     </div>
 
@@ -554,13 +587,27 @@
                             var beaconStats = manager.contactBeaconStats();
                             var unicastStats = manager.unicastStats();
                         %>
-                        Announcing <%= beaconStats.announced() %> user(s).
+                        Announcing <%= beaconStats.announced() %> user(s)<% if (beaconStats.inRooms() > 0) { %>,
+                        <%= beaconStats.inRooms() %> of them for being in a bridged room<% } %>.
                         <% if (unicastStats.running()) { %>
                             Replies accepted on <%= unicastStats.endpoint() %>
                             (<%= unicastStats.received() %> received).
                         <% } else if (SAMessageProperties.MESH_PRESENCE.getValue()) { %>
                             <b>Replies cannot be delivered: the listener is not running.</b>
                         <% } %>
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td width="1%" nowrap>&nbsp;</td>
+                <td>
+                    <input type="checkbox" name="meshPresenceRooms" id="meshPresenceRooms"
+                           <%= SAMessageProperties.MESH_PRESENCE_ROOMS.getValue() ? "checked" : "" %>>
+                    <label for="meshPresenceRooms">Also announce users while they are in a bridged room</label><br>
+                    <span class="jive-description">
+                        Operators see who is in the room before anyone speaks, and can open a private
+                        chat with them. Only this server's users, only in rooms that relay onto the
+                        mesh, and withdrawn as soon as they leave.
                     </span>
                 </td>
             </tr>
@@ -574,6 +621,73 @@
                         White, Yellow, Orange, Magenta, Red, Maroon, Purple, Dark Blue, Blue, Cyan,
                         Teal, Green, Dark Green or Brown. Pick one no operator uses.
                     </span>
+                </td>
+            </tr>
+        </table>
+    </div>
+
+    <br>
+    <div class="jive-contentBoxHeader">Delivery</div>
+    <div class="jive-contentBox">
+        <%
+            var retry = manager.retryStats();
+            var reads = manager.readStats();
+        %>
+        <table cellpadding="3" cellspacing="0" border="0" width="100%">
+            <tr>
+                <td width="1%" nowrap>
+                    <input type="checkbox" name="receipts" id="receipts"
+                           <%= SAMessageProperties.RECEIPTS.getValue() ? "checked" : "" %>>
+                </td>
+                <td>
+                    <label for="receipts"><b>Bridge delivered and read receipts</b></label><br>
+                    <span class="jive-description">
+                        Operators' receipts reach the XMPP sender as delivery receipts and read
+                        markers. An operator's one-to-one message is acknowledged to them only once
+                        the user's client confirms it received, then displayed, it.
+                        Sent <%= reads.deliveredSent() %> delivered and <%= reads.readSent() %> read
+                        receipt(s); <%= reads.awaitingRead() %> message(s) not yet read by their
+                        XMPP recipient.
+                    </span>
+                </td>
+            </tr>
+            <tr><td colspan="2">&nbsp;</td></tr>
+            <tr>
+                <td width="1%" nowrap>
+                    <input type="checkbox" name="retryUntilRead" id="retryUntilRead"
+                           <%= SAMessageProperties.RETRY_UNTIL_READ.getValue() ? "checked" : "" %>>
+                </td>
+                <td>
+                    <label for="retryUntilRead"><b>Retransmit one-to-one messages until the operator reads them</b></label><br>
+                    <span class="jive-description">
+                        The same message is sent again, at a doubling interval, until a read receipt
+                        arrives or the window below runs out. Retransmits give way to the outbound limit.
+                        <%= retry.pending() %> awaiting a receipt; <%= retry.retransmits() %>
+                        retransmit(s), <%= retry.read() %> read, <%= retry.gaveUp() %> given up.
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td width="1%" nowrap>&nbsp;</td>
+                <td>
+                    <input type="checkbox" name="retryRooms" id="retryRooms"
+                           <%= SAMessageProperties.RETRY_ROOM_MESSAGES.getValue() ? "checked" : "" %>>
+                    <label for="retryRooms">Room messages too, until anyone reads them</label><br>
+                    <span class="jive-description">
+                        Off by default: GeoChat clients are not known to send receipts for team or
+                        All Chat Rooms messages, so each would be retransmitted for the whole window.
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td width="1%" nowrap>&nbsp;</td>
+                <td>
+                    <label for="retryInterval">First retransmit after</label>
+                    <input type="text" name="retryInterval" id="retryInterval" size="5"
+                           value="<%= SAMessageProperties.RETRY_INTERVAL_SECONDS.getValue() %>"> seconds;
+                    <label for="retryWindow">give up after</label>
+                    <input type="text" name="retryWindow" id="retryWindow" size="6"
+                           value="<%= SAMessageProperties.RETRY_WINDOW_SECONDS.getValue() %>"> seconds
                 </td>
             </tr>
         </table>
