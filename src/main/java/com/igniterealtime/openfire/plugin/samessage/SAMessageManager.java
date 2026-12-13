@@ -3,6 +3,7 @@ package com.igniterealtime.openfire.plugin.samessage;
 import com.igniterealtime.openfire.plugin.samessage.bridge.DirectMessageBridge;
 import com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatEgress;
 import com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatIngress;
+import com.igniterealtime.openfire.plugin.samessage.bridge.HeldMessages;
 import com.igniterealtime.openfire.plugin.samessage.bridge.LoopGuard;
 import com.igniterealtime.openfire.plugin.samessage.bridge.MeshContactBeacon;
 import com.igniterealtime.openfire.plugin.samessage.bridge.MeshPresenceBridge;
@@ -12,12 +13,18 @@ import com.igniterealtime.openfire.plugin.samessage.bridge.MucInjector;
 import com.igniterealtime.openfire.plugin.samessage.bridge.XmppReadTracker;
 import com.igniterealtime.openfire.plugin.samessage.cot.CotEvent;
 import com.igniterealtime.openfire.plugin.samessage.cot.TakFrame;
+import com.igniterealtime.openfire.plugin.samessage.mesh.ContactStore;
+import com.igniterealtime.openfire.plugin.samessage.mesh.DbContactStore;
+import com.igniterealtime.openfire.plugin.samessage.mesh.KnownContact;
+import com.igniterealtime.openfire.plugin.samessage.mesh.KnownContacts;
+import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContactRegistry;
 import com.igniterealtime.openfire.plugin.samessage.net.CotListener;
 import com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport;
 import com.igniterealtime.openfire.plugin.samessage.net.ProtocolNegotiator;
 import com.igniterealtime.openfire.plugin.samessage.net.SourceFilter;
 import com.igniterealtime.openfire.plugin.samessage.net.UnicastCotServer;
+import org.jivesoftware.database.DbConnectionManager;
 import org.jivesoftware.openfire.XMPPServer;
 import org.jivesoftware.openfire.muc.MUCEventDispatcher;
 import org.slf4j.Logger;
@@ -63,11 +70,21 @@ public class SAMessageManager implements CotListener {
     /** How often bounced deliveries to XMPP users are retried and old receipts forgotten. */
     private static final int READ_SWEEP_SECONDS = 30;
 
+    /** How often remembered contacts' changes are written to the database. */
+    private static final int KNOWN_FLUSH_SECONDS = 60;
+
+    /** How often contacts off the air past the retention period are forgotten. */
+    private static final int RETENTION_SWEEP_SECONDS = 600;
+
+    /** How often held messages are offered to operators back on the air, and old ones returned. */
+    private static final int HELD_TICK_SECONDS = 5;
+
     /** Hex digits of the domain hash in the gateway's own contact UID. */
     private static final int GATEWAY_UID_HASH_LENGTH = 12;
 
     private final RoomBindingStore bindings = new RoomBindingStore();
     private final MeshContactRegistry contacts = new MeshContactRegistry();
+    private final KnownContacts known = new KnownContacts(System::currentTimeMillis);
     private final MucInjector injector = new MucInjector();
     private final MeshRosterGroup rosterGroup = new MeshRosterGroup();
     private final SAMessageFileConfig fileConfig = new SAMessageFileConfig();
@@ -85,6 +102,8 @@ public class SAMessageManager implements CotListener {
     private MucEventBridge mucListener;
     private MeshRetryQueue retryQueue;
     private XmppReadTracker readTracker;
+    private HeldMessages held;
+    private ContactStore contactStore = ContactStore.NONE;
     private ScheduledExecutorService scheduler;
 
     /** The periodic tasks of the running transport, cancelled when it stops so a restart does not double them. */
@@ -107,6 +126,11 @@ public class SAMessageManager implements CotListener {
 
         loopGuard = new LoopGuard(SAMessageProperties.UID_PREFIX.getValue(),
             SAMessageProperties.FLOW_TAG.getValue());
+        // Before anything that adds contacts, so those remembered from before a restart are there first.
+        known.configure(SAMessageProperties.KEEP_OFFLINE_CONTACTS.getValue(),
+            SAMessageProperties.CONTACT_RETENTION_DAYS.getValue());
+        contactStore = new DbContactStore(DbConnectionManager::getConnection);
+        known.load(contactStore);
         configureIgnoredSources();
         contacts.setGraceSeconds(SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue());
 
@@ -127,6 +151,9 @@ public class SAMessageManager implements CotListener {
         retryQueue = new MeshRetryQueue(egress::retransmit, router, System::currentTimeMillis);
         readTracker = new XmppReadTracker(egress::transmitReceipt, router, System::currentTimeMillis);
         configureDelivery();
+        held = new HeldMessages(router, System::currentTimeMillis);
+        held.configure(SAMessageProperties.HOLD_MESSAGES_HOURS.getValue());
+        held.load(contactStore);
         egress.setRetryQueue(retryQueue);
         ingress.setRetryQueue(retryQueue);
 
@@ -141,6 +168,7 @@ public class SAMessageManager implements CotListener {
         // Built before the component starts: a probe answered without it reports every contact as gone.
         directMessages = new DirectMessageBridge(contacts, egress, injector, rosterGroup, contactBeacon);
         directMessages.setDeliveryAssurance(retryQueue, readTracker);
+        directMessages.setKnownContacts(known, held);
         ingress.setDirect(directMessages);
         egress.indexUsers();
 
@@ -148,11 +176,14 @@ public class SAMessageManager implements CotListener {
         injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue(), directMessages,
             SAMessageProperties.MESH_NICKNAME_SUFFIX.getValue());
 
-        startRosterSharing();
-
-        presenceBridge = new MeshPresenceBridge(bindings, contacts, injector, rosterGroup);
+        // Before the roster group starts, which keeps exactly the contacts this bridge says belong.
+        presenceBridge = new MeshPresenceBridge(bindings, contacts, injector, rosterGroup, known);
         rosterGroup.setFence(injector::withoutOccupant);
+        startRosterSharing();
         contacts.addListener(presenceBridge);
+        contacts.addListener(new BackOnAir());
+        known.addListener(presenceBridge);
+        known.addListener(this::onForgotten);
 
         // Before the MUC listener, which runs its roster work on this thread rather than Openfire's.
         scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -194,6 +225,7 @@ public class SAMessageManager implements CotListener {
         stopStep("withdraw mesh occupants from their rooms", injector::stop);
         stopStep("empty the shared contact-list group", rosterGroup::stop);
         stopTransport();
+        stopStep("store the known mesh contacts", () -> known.flush(contacts));
         if (scheduler != null) {
             scheduler.shutdownNow();
             scheduler = null;
@@ -218,7 +250,7 @@ public class SAMessageManager implements CotListener {
             return;
         }
         rosterGroup.start(SAMessageProperties.ROSTER_GROUP.getValue(),
-            SAMessageProperties.ROSTER_VISIBLE_TO.getValue(), injector.jidsFor(contacts.all()));
+            SAMessageProperties.ROSTER_VISIBLE_TO.getValue(), presenceBridge.rosterJids());
     }
 
     /** Joins the multicast groups and starts the periodic tasks. Safe to call when already up. */
@@ -273,6 +305,14 @@ public class SAMessageManager implements CotListener {
             RETRY_TICK_SECONDS, RETRY_TICK_SECONDS);
         schedule("redeliver returned messages to XMPP users", readTracker::sweep,
             READ_SWEEP_SECONDS, READ_SWEEP_SECONDS);
+        schedule("store the known mesh contacts", () -> known.flush(contacts),
+            KNOWN_FLUSH_SECONDS, KNOWN_FLUSH_SECONDS);
+        schedule("forget mesh contacts off the air past the retention period", () -> known.sweep(this::isOnAir),
+            RETENTION_SWEEP_SECONDS, RETENTION_SWEEP_SECONDS);
+        schedule("send messages held for operators back on the air", () -> {
+            held.release();
+            held.expire();
+        }, HELD_TICK_SECONDS, HELD_TICK_SECONDS);
     }
 
     private void schedule(String what, Runnable task, long initialSeconds, long periodSeconds) {
@@ -308,7 +348,13 @@ public class SAMessageManager implements CotListener {
         }
         ignoredSources = filter;
         if (filter.isEmpty()) return;
+        // Forgotten as well, or they would stay in contact lists as operators off the air.
+        List<String> ignoredUids = new ArrayList<>();
+        for (MeshContact c : contacts.all()) {
+            if (c.source != null && filter.matches(c.source)) ignoredUids.add(c.uid);
+        }
         int removed = contacts.removeFrom(filter::matches);
+        for (String uid : ignoredUids) known.forget(uid, this::isOnAir);
         if (removed > 0) {
             Log.info("removed {} mesh contact(s) heard from now-ignored senders {}", removed, filter.entries());
         }
@@ -324,9 +370,64 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.FLOW_TAG.getValue());
     }
 
-    /** Applies the hold on a user's first private message, which waits for their beacon to settle. */
+    /**
+     * Applies the hold on a user's first private message, which waits for their beacon to settle, and
+     * the same wait for messages held while their operator was off the air.
+     */
     private void configureFirstMessageDelay() {
-        directMessages.setFirstMessageDelay(scheduler, SAMessageProperties.FIRST_MESSAGE_DELAY_MILLIS.getValue());
+        int delay = SAMessageProperties.FIRST_MESSAGE_DELAY_MILLIS.getValue();
+        directMessages.setFirstMessageDelay(scheduler, delay);
+        held.wire(contacts::get, directMessages::releaseHeld, scheduler, delay);
+    }
+
+    /**
+     * Applies the settings for operators off the air. Switched off, those off the air are forgotten
+     * at once; switched on, the stored ones come back and everyone on the air is remembered.
+     */
+    private void configureKnownContacts() {
+        boolean wasOn = known.isEnabled();
+        boolean on = SAMessageProperties.KEEP_OFFLINE_CONTACTS.getValue();
+        known.configure(on, SAMessageProperties.CONTACT_RETENTION_DAYS.getValue());
+        if (wasOn && !on) {
+            known.disable(this::isOnAir);
+        } else if (!wasOn && on) {
+            known.load(contactStore);
+        }
+        held.configure(SAMessageProperties.HOLD_MESSAGES_HOURS.getValue());
+    }
+
+    /** Whether an operator's beacon is current. */
+    public boolean isOnAir(String uid) {
+        return contacts.get(uid) != null;
+    }
+
+    /** Whether a message to this operator is worth transmitting now: always, unless they are known to be away. */
+    private boolean reachable(String uid) {
+        return !known.isEnabled() || isOnAir(uid);
+    }
+
+    /** A forgotten operator's held messages go back to their senders, and their retries stop. */
+    private void onForgotten(KnownContact contact) {
+        held.returnAll(contact.uid, "not delivered: " + contact.displayName()
+            + " was forgotten before coming back on the air");
+        retryQueue.forget(contact.uid);
+    }
+
+    /** An operator back on the air gets what waited for them, and what they had not yet acknowledged. */
+    private final class BackOnAir implements MeshContactRegistry.Listener {
+        @Override
+        public void onContactAppeared(MeshContact contact) {
+            retryQueue.resume(contact.uid);
+            if (held.hasHeld(contact.uid)) held.requestRelease(0);
+        }
+
+        @Override
+        public void onContactUpdated(MeshContact contact, String previousCallsign, String previousTeam) {
+        }
+
+        @Override
+        public void onContactExpired(MeshContact contact) {
+        }
     }
 
     /** Applies the receipt and retransmit settings. */
@@ -337,6 +438,7 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.RECEIPTS.getValue(),
             SAMessageProperties.RETRY_INTERVAL_SECONDS.getValue(),
             SAMessageProperties.RETRY_WINDOW_SECONDS.getValue());
+        retryQueue.setOnAir(this::reachable, SAMessageProperties.HOLD_MESSAGES_HOURS.getValue());
         readTracker.setEnabled(SAMessageProperties.RECEIPTS.getValue());
     }
 
@@ -376,6 +478,7 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.MESH_NICKNAME_SUFFIX.getValue());
         startRosterSharing();
         contacts.setGraceSeconds(SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue());
+        configureKnownContacts();
         loopGuard.configure(SAMessageProperties.UID_PREFIX.getValue(),
             SAMessageProperties.FLOW_TAG.getValue());
         configureIgnoredSources();
@@ -486,6 +589,30 @@ public class SAMessageManager implements CotListener {
             if (binding.egressActive()) users.addAll(injector.localUsersIn(binding.roomJid));
         }
         return users;
+    }
+
+    /** Held-message counters for the admin console. */
+    public HeldMessages.Stats heldStats() {
+        return held == null ? new HeldMessages.Stats(0, 0, 0, 0) : held.stats();
+    }
+
+    /** How many messages wait for one operator. */
+    public int heldFor(String uid) {
+        return held == null ? 0 : held.count(uid);
+    }
+
+    /** Forgets one operator who is off the air; false if they are on the air or unknown. */
+    public boolean forgetContact(String uid) {
+        return known.forget(uid, this::isOnAir);
+    }
+
+    /** Forgets every operator who is off the air; returns how many. */
+    public int forgetOffAirContacts() {
+        return known.forgetAll(c -> true, this::isOnAir);
+    }
+
+    public KnownContacts getKnownContacts() {
+        return known;
     }
 
     /** Retransmit counters for the admin console. */

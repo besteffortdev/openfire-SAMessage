@@ -57,8 +57,8 @@
 <h2>Mesh operators in contact lists</h2>
 
 <p>
-    Switch on <em>Show mesh operators in users' contact lists</em> and each operator currently on
-    the air appears in ordinary users' rosters, showing as online or offline as they come and go,
+    Switch on <em>Show mesh operators in users' contact lists</em> and each operator heard on the
+    mesh appears in ordinary users' rosters, online while on the air and unavailable while off it,
     with their ATAK team as their status.
 </p>
 
@@ -236,6 +236,32 @@
     the project README for what to check.
 </p>
 
+<h2>Operators off the air</h2>
+
+<p>
+    With <em>Keep operators in contact lists while they are off the air</em> (on by default), an
+    operator whose radio drops out, or who closes ATAK or WinTAK, leaves the bridged rooms but stays
+    in contact lists as unavailable. A one-to-one message to them is held and sent, in order, as
+    soon as their beacon is heard again, then retransmitted until read like any other.
+</p>
+
+<ul>
+    <li>A message that waits longer than <em>Return a waiting message to its sender after</em>
+        (72 hours by default; 0 waits as long as the operator is remembered) goes back to its
+        sender as an error. At most 100 messages wait for one operator.</li>
+    <li>An operator is forgotten after <em>Forget an operator after</em> days off the air (0, the
+        default, never), or with <em>Forget</em> in the contacts table on the <em>ATAK Bridge</em>
+        page. They then leave contact lists, and their waiting messages go back to the senders.</li>
+    <li>Remembered operators and waiting messages are stored in Openfire's database and survive a
+        restart. No Openfire user accounts are created.</li>
+</ul>
+
+<p>
+    <em>Let users search the mesh operators</em> (off by default) makes the mesh service a user
+    directory (XEP-0055): a client's user search finds operators by callsign or team, on the air or
+    not. Only this server's users who can see the contact list may search.
+</p>
+
 <h2>Ignoring a TAK Server</h2>
 
 <p>
@@ -243,7 +269,7 @@
     address in <em>Ignore CoT from</em> on the <em>ATAK Bridge</em> settings page to drop all of it:
     beacons, chat, receipts and protocol announcements. Entries are IP addresses or subnets
     (<code>192.0.2.15, 192.0.2.0/24, fd00::/8</code>), never host names. On save, contacts already
-    heard from those addresses are removed at once. It filters by sender address, so a genuine
+    heard from those addresses are removed and forgotten at once. It filters by sender address, so a genuine
     operator transmitting from the same address is ignored too.
 </p>
 
@@ -274,6 +300,7 @@
               staleSeconds="180" activeTtlSeconds="900" firstMessageDelayMillis="200"/&gt;
     &lt;delivery receipts="true" retryUntilRead="true" retryRooms="false"
               retryIntervalSeconds="20" retryWindowSeconds="1800"/&gt;
+    &lt;contacts keepOffline="true" retentionDays="0" holdMessagesHours="72" search="false"/&gt;
     &lt;defaults direction="BOTH" occupants="true"&gt;
       &lt;rule pattern="cyan-*" chatroom="Cyan"/&gt;
       &lt;rule pattern="mesh-*" chatroom="All Chat Rooms"/&gt;

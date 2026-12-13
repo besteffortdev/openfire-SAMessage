@@ -2,6 +2,8 @@ package com.igniterealtime.openfire.plugin.samessage.bridge;
 
 import com.igniterealtime.openfire.plugin.samessage.RoomBinding;
 import com.igniterealtime.openfire.plugin.samessage.RoomBindingStore;
+import com.igniterealtime.openfire.plugin.samessage.mesh.KnownContact;
+import com.igniterealtime.openfire.plugin.samessage.mesh.KnownContacts;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContactRegistry;
 import org.slf4j.Logger;
@@ -10,15 +12,18 @@ import org.xmpp.packet.JID;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Locale;
 
 /**
  * Decides which mesh contacts belong in which rooms and contact lists, and keeps them there as
  * contacts appear, change and expire. A room bound to "All Chat Rooms" shows every contact; a team
- * room shows that team. {@link MucInjector} does the joining and leaving.
+ * room shows that team. Rooms show only who is on the air; contact lists also keep, as unavailable,
+ * the operators {@link KnownContacts} remembers. {@link MucInjector} does the joining and leaving.
  */
-public class MeshPresenceBridge implements MeshContactRegistry.Listener {
+public class MeshPresenceBridge implements MeshContactRegistry.Listener, KnownContacts.Listener {
 
     private static final Logger Log = LoggerFactory.getLogger(MeshPresenceBridge.class);
 
@@ -27,12 +32,21 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
     private final MucInjector injector;
     private final MeshRosterGroup roster;
 
+    /** Who stays in contact lists while off the air; null keeps nobody. */
+    private final KnownContacts known;
+
     public MeshPresenceBridge(RoomBindingStore bindings, MeshContactRegistry contacts,
                               MucInjector injector, MeshRosterGroup roster) {
+        this(bindings, contacts, injector, roster, null);
+    }
+
+    public MeshPresenceBridge(RoomBindingStore bindings, MeshContactRegistry contacts,
+                              MucInjector injector, MeshRosterGroup roster, KnownContacts known) {
         this.bindings = bindings;
         this.contacts = contacts;
         this.injector = injector;
         this.roster = roster;
+        this.known = known;
     }
 
     /**
@@ -41,6 +55,9 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
      */
     @Override
     public void onContactAppeared(MeshContact contact) {
+        // Back under a new callsign: the address it had while off the air goes first.
+        String renamedFrom = known == null ? null : known.remember(contact);
+        if (renamedFrom != null) withdraw(injector.jidFor(contact.uid, renamedFrom), contact.uid);
         share(contact);
         for (RoomBinding binding : bindings.all()) {
             if (showsTeam(binding, contact.team)) {
@@ -55,6 +72,7 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
      */
     @Override
     public void onContactUpdated(MeshContact contact, String previousCallsign, String previousTeam) {
+        if (known != null) known.remember(contact);
         boolean renamed = previousCallsign != null && !previousCallsign.equals(contact.displayName());
 
         for (RoomBinding binding : bindings.all()) {
@@ -70,13 +88,7 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
         }
 
         // The old address goes first, or the contact shows under both names.
-        if (renamed) {
-            JID previous = injector.jidFor(contact.uid, previousCallsign);
-            if (previous != null) {
-                roster.remove(previous);
-                announce(previous, null);
-            }
-        }
+        if (renamed) withdraw(injector.jidFor(contact.uid, previousCallsign), contact.uid);
         share(contact);
 
         for (RoomBinding binding : bindings.all()) {
@@ -86,6 +98,10 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
         }
     }
 
+    /**
+     * Off the air: out of the rooms. A remembered contact stays in contact lists as unavailable, so
+     * messages to them can wait; anyone else leaves the lists too.
+     */
     @Override
     public void onContactExpired(MeshContact contact) {
         for (RoomBinding binding : bindings.all()) {
@@ -93,11 +109,34 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
         }
 
         JID jid = injector.jidFor(contact.uid, contact.displayName());
-        if (jid != null) {
-            roster.remove(jid);
+        if (known != null && known.contains(contact.uid)) {
+            known.wentOffAir(contact);
             // Pushed, because nothing probes for a contact that has gone.
             announce(jid, null);
+        } else {
+            withdraw(jid, contact.uid);
         }
+    }
+
+    /** Forgotten while off the air: they leave contact lists too. */
+    @Override
+    public void onContactForgotten(KnownContact contact) {
+        if (contacts.get(contact.uid) != null) return;      // back on the air meanwhile
+        withdraw(injector.jidFor(contact.uid, contact.displayName()), contact.uid);
+    }
+
+    /**
+     * Takes an address out of contact lists and reports it gone, unless another operator still holds
+     * it: two who share a callsign share one contact-list entry.
+     */
+    private void withdraw(JID jid, String uid) {
+        if (jid == null) return;
+        JID bare = jid.asBareJID();
+        for (JID other : rosterJids()) {
+            if (other.asBareJID().equals(bare) && !jid.equals(other)) return;
+        }
+        roster.remove(jid);
+        announce(jid, null);
     }
 
     /** Makes one contact visible in rosters, and tells anyone watching that they are on the air. */
@@ -108,10 +147,11 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
         announce(jid, statusOf(contact));
     }
 
-    /** Brings the roster group in line with everyone currently on the air. */
+    /** Brings the roster group in line with everyone on the air and everyone remembered. */
     public void syncRoster() {
         Collection<MeshContact> live = contacts.all();
-        roster.retainOnly(injector.jidsFor(live));
+        if (known != null) live.forEach(known::remember);
+        roster.retainOnly(rosterJids());
         for (MeshContact contact : live) {
             JID jid = injector.jidFor(contact.uid, contact.displayName());
             if (jid != null) announce(jid, statusOf(contact));
@@ -128,6 +168,19 @@ public class MeshPresenceBridge implements MeshContactRegistry.Listener {
             // One step of a contact event: the room and roster updates around it still go ahead.
             Log.debug("could not publish presence for {}", contactJid, e);
         }
+    }
+
+    /** The full JIDs that belong in contact lists: everyone on the air, and everyone remembered. */
+    public Set<JID> rosterJids() {
+        Set<JID> jids = new LinkedHashSet<>(injector.jidsFor(contacts.all()));
+        if (known != null) {
+            for (KnownContact c : known.all()) {
+                if (contacts.get(c.uid) != null) continue;      // the live callsign wins
+                JID jid = injector.jidFor(c.uid, c.displayName());
+                if (jid != null) jids.add(jid);
+            }
+        }
+        return jids;
     }
 
     /** Reports every mesh contact as gone. Used on shutdown, before the domain is given up. */

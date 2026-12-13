@@ -115,14 +115,16 @@ public class MeshComponent implements Component {
     }
 
     /**
-     * The name Openfire shows for a mesh address: the live contact's callsign plus the suffix, or the
-     * node for a contact that has gone. Never null, since a contact list would show a blank entry.
+     * The name Openfire shows for a mesh address: the callsign plus the suffix, from the live contact
+     * or, while they are off the air, the remembered one; the node for a contact nobody knows. Never
+     * null, since a contact list would show a blank entry.
      */
     String nicknameFor(JID meshJid) {
         MeshDirectory current = directory;
         MeshContact contact = current == null ? null : current.lookup(meshJid);
+        String known = contact != null || current == null ? null : current.knownName(meshJid);
 
-        String callsign = contact != null ? contact.displayName() : meshJid.getNode();
+        String callsign = contact != null ? contact.displayName() : known != null ? known : meshJid.getNode();
         if (callsign == null || callsign.isBlank()) return meshJid.toBareJID();
 
         String suffix = nicknameSuffix;
@@ -370,15 +372,21 @@ public class MeshComponent implements Component {
             return;
         }
 
+        // On the air, with nothing ahead of it: straight out. Otherwise it waits its turn.
         MeshContact contact = d.lookup(contactJid);
-        if (contact == null) {
-            bounce(message, PacketError.Condition.recipient_unavailable,
-                "that operator is not on the air");
+        if (contact != null && !d.hasHeld(contact)) {
+            if (!d.sendDirect(contact, message)) {
+                bounce(message, PacketError.Condition.resource_constraint,
+                    "the message could not be transmitted on the mesh");
+            }
             return;
         }
-        if (!d.sendDirect(contact, message)) {
-            bounce(message, PacketError.Condition.resource_constraint,
-                "the message could not be transmitted on the mesh");
+        switch (d.holdForReturn(contactJid, message)) {
+            case HELD -> Log.debug("holding a message to {} until they are back on the air", contactJid);
+            case FULL -> bounce(message, PacketError.Condition.resource_constraint,
+                "too many messages are already waiting for that operator to come back on the air");
+            default -> bounce(message, PacketError.Condition.recipient_unavailable,
+                "that operator is not on the air");
         }
     }
 
@@ -402,12 +410,14 @@ public class MeshComponent implements Component {
         XMPPServer.getInstance().getPacketRouter().route(packet);
     }
 
-    /** Answers disco#info, disco#items and vCard requests, and refuses every other IQ. */
+    /** Answers disco#info, disco#items, vCard and, when it is on, search requests; refuses every other IQ. */
     private void handleIq(IQ iq) {
         if (iq.getType() != IQ.Type.get && iq.getType() != IQ.Type.set) return;   // result / error
 
         Element child = iq.getChildElement();
         String namespace = child == null ? null : child.getNamespaceURI();
+        MeshDirectory d = directory;
+        boolean search = d != null && d.searchEnabled() && iq.getTo() != null && iq.getTo().getNode() == null;
 
         IQ reply = IQ.createResultIQ(iq);
         if (IQ.Type.get == iq.getType() && NS_DISCO_INFO.equals(namespace)) {
@@ -416,7 +426,17 @@ public class MeshComponent implements Component {
             identity.addAttribute("category", "gateway");
             identity.addAttribute("type", "atak");
             identity.addAttribute("name", getName());
+            if (search) {
+                // How clients find a user directory: a second identity on the same service.
+                Element directoryIdentity = query.addElement("identity");
+                directoryIdentity.addAttribute("category", "directory");
+                directoryIdentity.addAttribute("type", "user");
+                directoryIdentity.addAttribute("name", "ATAK mesh operators");
+                query.addElement("feature").addAttribute("var", MeshSearch.NS_SEARCH);
+            }
             query.addElement("feature").addAttribute("var", NS_DISCO_INFO);
+        } else if (search && MeshSearch.NS_SEARCH.equals(namespace)) {
+            reply = answerSearch(iq, d);
         } else if (IQ.Type.get == iq.getType() && NS_DISCO_ITEMS.equals(namespace)) {
             // Deliberately empty: the mesh roster belongs in the rooms, not in a service listing.
             reply.setChildElement("query", NS_DISCO_ITEMS);
@@ -429,6 +449,24 @@ public class MeshComponent implements Component {
             reply.setError(PacketError.Condition.service_unavailable);
         }
         send(reply);
+    }
+
+    /** A search form or its results, for this server's users only: the list names who is on the mesh. */
+    private static IQ answerSearch(IQ iq, MeshDirectory d) {
+        IQ reply = IQ.createResultIQ(iq);
+        if (!d.maySearch(iq.getFrom())) {
+            reply.setChildElement(iq.getChildElement().createCopy());
+            reply.setError(new PacketError(PacketError.Condition.forbidden, PacketError.Type.auth,
+                "Searching the mesh operators is for this server's users who can see them."));
+            return reply;
+        }
+        if (iq.getType() == IQ.Type.get) {
+            reply.setChildElement(MeshSearch.searchForm());
+        } else {
+            reply.setChildElement(MeshSearch.answer(iq.getChildElement(), d.searchable()));
+            Log.debug("mesh search by {}", iq.getFrom());
+        }
+        return reply;
     }
 
     /**

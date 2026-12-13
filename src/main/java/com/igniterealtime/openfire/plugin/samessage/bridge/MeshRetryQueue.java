@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 
 /**
  * XMPP → mesh delivery assurance: messages sent onto the radio wait here for the mesh's receipts.
@@ -56,16 +57,24 @@ public class MeshRetryQueue {
         final Origin origin;
         final boolean retransmit;
         final long firstSent;
+        /** The one-to-one recipient's UID; null for a room message, which never pauses. */
+        final String recipientUid;
         long interval;
         long nextAt;
         int attempts;
         boolean delivered;
+        /** Time spent with the recipient off the air, which does not count against the window. */
+        long offAirMillis;
+        long lastChecked;
 
-        Pending(GeoChatMessage message, Origin origin, boolean retransmit, long now, long interval) {
+        Pending(GeoChatMessage message, Origin origin, boolean retransmit, String recipientUid,
+                long now, long interval) {
             this.message = message;
             this.origin = origin;
             this.retransmit = retransmit;
+            this.recipientUid = recipientUid;
             this.firstSent = now;
+            this.lastChecked = now;
             this.interval = interval;
             this.nextAt = now + interval;
         }
@@ -83,6 +92,12 @@ public class MeshRetryQueue {
     private volatile boolean forwardReceipts = true;
     private volatile long intervalMillis = 20_000L;
     private volatile long windowMillis = 1_800_000L;
+
+    /** Whether a one-to-one recipient is on the air; retransmits to one who is not wait for them. */
+    private volatile Predicate<String> onAir = uid -> true;
+
+    /** Longest a message waits for its recipient to come back; 0 waits as long as they are known. */
+    private volatile long offAirLimitMillis;
 
     private final AtomicLong retransmits = new AtomicLong();
     private final AtomicLong confirmedRead = new AtomicLong();
@@ -105,20 +120,57 @@ public class MeshRetryQueue {
     }
 
     /**
+     * Pauses retransmits to recipients who are off the air: the window does not run while they are
+     * away, and they get the message again as soon as they are back ({@link #resume}).
+     *
+     * @param onAir          whether a contact UID is on the air
+     * @param offAirLimitHours give up on a message whose recipient has been away this long; 0 never
+     */
+    public void setOnAir(Predicate<String> onAir, int offAirLimitHours) {
+        this.onAir = onAir == null ? uid -> true : onAir;
+        this.offAirLimitMillis = Math.max(0, offAirLimitHours) * 3_600_000L;
+    }
+
+    /**
      * Records a one-to-one message just transmitted. It is tracked even with retries off, so its
      * receipts still reach the sender.
      */
     public void trackDirect(GeoChatMessage message, Origin origin) {
+        trackDirect(message, origin, null);
+    }
+
+    /** As {@link #trackDirect(GeoChatMessage, Origin)}, naming the recipient, so retries can wait for them. */
+    public void trackDirect(GeoChatMessage message, Origin origin, String recipientUid) {
         if (!retryDirect && !(forwardReceipts && origin != null && origin.xmppId() != null)) return;
-        track(message, origin, retryDirect);
+        track(message, origin, retryDirect, recipientUid);
     }
 
     /** Records a room message just transmitted; tracked only when room retries are on. */
     public void trackRoom(GeoChatMessage message) {
-        if (retryRooms) track(message, null, true);
+        if (retryRooms) track(message, null, true, null);
     }
 
-    private synchronized void track(GeoChatMessage message, Origin origin, boolean retransmit) {
+    /** A recipient is back on the air: what they have not acknowledged goes again at the next tick. */
+    public synchronized void resume(String recipientUid) {
+        if (recipientUid == null) return;
+        long now = clock.getAsLong();
+        for (Pending p : pending.values()) {
+            if (recipientUid.equals(p.recipientUid) && p.retransmit && !p.delivered) p.nextAt = now;
+        }
+    }
+
+    /** A recipient was forgotten: their messages are no longer retried. */
+    public synchronized void forget(String recipientUid) {
+        if (recipientUid == null) return;
+        for (Iterator<Pending> it = pending.values().iterator(); it.hasNext(); ) {
+            Pending p = it.next();
+            if (!recipientUid.equals(p.recipientUid)) continue;
+            it.remove();
+            if (p.retransmit) gaveUp.incrementAndGet();
+        }
+    }
+
+    private synchronized void track(GeoChatMessage message, Origin origin, boolean retransmit, String recipientUid) {
         if (message == null || message.messageId == null) return;
         if (pending.size() >= MAX_PENDING) {
             Iterator<Map.Entry<String, Pending>> oldest = pending.entrySet().iterator();
@@ -128,7 +180,8 @@ public class MeshRetryQueue {
             Log.warn("{} messages already await a receipt from the mesh; no longer retrying the "
                 + "oldest, to '{}'", MAX_PENDING, LogSafe.text(dropped.message.chatroom));
         }
-        pending.put(message.messageId, new Pending(message, origin, retransmit, clock.getAsLong(), intervalMillis));
+        pending.put(message.messageId,
+            new Pending(message, origin, retransmit, recipientUid, clock.getAsLong(), intervalMillis));
     }
 
     /**
@@ -201,12 +254,22 @@ public class MeshRetryQueue {
         }
     }
 
-    /** Takes the expired entries out, and returns those due a retransmit. */
+    /**
+     * Takes the expired entries out, and returns those due a retransmit. Time with the recipient off
+     * the air is not counted against the window, and nothing is sent to them meanwhile.
+     */
     private synchronized List<Pending> due(long now) {
         List<Pending> due = new ArrayList<>();
+        long offAirLimit = offAirLimitMillis;
         for (Iterator<Pending> it = pending.values().iterator(); it.hasNext(); ) {
             Pending p = it.next();
-            if (now - p.firstSent >= windowMillis) {
+            boolean away = p.recipientUid != null && !onAir.test(p.recipientUid);
+            if (away) p.offAirMillis += Math.max(0, now - p.lastChecked);
+            p.lastChecked = now;
+
+            boolean windowSpent = now - p.firstSent - p.offAirMillis >= windowMillis;
+            boolean awayTooLong = away && offAirLimit > 0 && p.offAirMillis >= offAirLimit;
+            if (windowSpent || awayTooLong) {
                 it.remove();
                 if (p.retransmit) {
                     gaveUp.incrementAndGet();
@@ -215,7 +278,7 @@ public class MeshRetryQueue {
                 }
                 continue;
             }
-            if (p.retransmit && p.nextAt <= now) due.add(p);
+            if (!away && p.retransmit && p.nextAt <= now) due.add(p);
         }
         return due;
     }

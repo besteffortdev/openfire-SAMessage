@@ -18,7 +18,7 @@
         one place. Bump it in pom.xml, not here.
     -->
     <version>${project.version}</version>
-    <date>10/18/2026</date>
+    <date>12/11/2026</date>
     <!--
         The Plugins page turns this into the link on the plugin's row. It points at the public
         GitHub mirror rather than the GitLab origin: the mirror is the copy an administrator
@@ -27,6 +27,14 @@
     -->
     <url>https://github.com/besteffortdev/openfire-SAMessage</url>
     <minServerVersion>5.0.5</minServerVersion>
+
+    <!--
+        Openfire creates the plugin's tables (known mesh contacts, and messages held for them) from
+        database/samessage_<database type>.sql the first time it loads a plugin with this key, and
+        records the version in ofVersion. A later schema goes in database/upgrade/<version>/.
+    -->
+    <databaseKey>samessage</databaseKey>
+    <databaseVersion>1</databaseVersion>
     <licenseType>apache</licenseType>
 
     <!--

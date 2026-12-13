@@ -161,6 +161,25 @@ public final class SAMessageProperties {
     public static final SystemProperty<String> PROTOCOL_VERSION =
         stringProp("plugin.samessage.protocolVersion", "auto");
 
+    /**
+     * Whether operators stay in contact lists, as unavailable, after their beacon goes stale, with
+     * messages to them held until they are back. Off, they leave as soon as they go off the air.
+     */
+    public static final SystemProperty<Boolean> KEEP_OFFLINE_CONTACTS =
+        boolProp("plugin.samessage.keepOfflineContacts", true);
+
+    /** Days an operator may stay off the air before they are forgotten; 0 keeps them until an admin forgets them. */
+    public static final SystemProperty<Integer> CONTACT_RETENTION_DAYS =
+        intProp("plugin.samessage.contactRetentionDays", 0, 0, 3650);
+
+    /** Hours a message waits for an operator to come back before it returns to its sender; 0 waits as long as they are known. */
+    public static final SystemProperty<Integer> HOLD_MESSAGES_HOURS =
+        intProp("plugin.samessage.holdMessagesHours", 72, 0, 8760);
+
+    /** Whether the mesh component answers user searches (XEP-0055) over every known operator. */
+    public static final SystemProperty<Boolean> SEARCH =
+        boolProp("plugin.samessage.search", false);
+
     private static SystemProperty<Boolean> boolProp(String key, boolean defaultValue) {
         return register(key, SystemProperty.Builder.ofType(Boolean.class).setDefaultValue(defaultValue));
     }

@@ -127,7 +127,8 @@ public class SAMessageFileConfig {
             + applyBehaviour(root.element("behaviour"), warnings)
             + applyRoster(root.element("roster"), warnings)
             + applyPresence(root.element("presence"), warnings)
-            + applyDelivery(root.element("delivery"), warnings);
+            + applyDelivery(root.element("delivery"), warnings)
+            + applyContacts(root.element("contacts"), warnings);
 
         int rules = applyDefaults(manager, root.element("defaults"), warnings);
 
@@ -205,6 +206,16 @@ public class SAMessageFileConfig {
                 SAMessageProperties.MESH_ACTIVE_TTL_SECONDS, warnings)
             + applyInt(presence, "firstMessageDelayMillis",
                 SAMessageProperties.FIRST_MESSAGE_DELAY_MILLIS, warnings);
+    }
+
+    /** {@code <contacts>}: keeping operators who are off the air, the messages held for them, and search. */
+    private int applyContacts(Element contacts, List<String> warnings) {
+        if (contacts == null) return 0;
+
+        return applyBool(contacts, "keepOffline", SAMessageProperties.KEEP_OFFLINE_CONTACTS, warnings)
+            + applyInt(contacts, "retentionDays", SAMessageProperties.CONTACT_RETENTION_DAYS, warnings)
+            + applyInt(contacts, "holdMessagesHours", SAMessageProperties.HOLD_MESSAGES_HOURS, warnings)
+            + applyBool(contacts, "search", SAMessageProperties.SEARCH, warnings);
     }
 
     /** {@code <delivery>}: receipts, and retransmitting messages until the mesh has read them. */

@@ -47,6 +47,11 @@
         goes for the .jspf fragments, which are compiled into every page that includes them.
     -->
     <fileSets>
+        <!-- The schema scripts Openfire runs from <plugin>/database when it first loads the plugin. -->
+        <fileSet>
+            <directory>src/main/database</directory>
+            <outputDirectory>database</outputDirectory>
+        </fileSet>
         <fileSet>
             <directory>src/main/webapp</directory>
             <outputDirectory>web</outputDirectory>

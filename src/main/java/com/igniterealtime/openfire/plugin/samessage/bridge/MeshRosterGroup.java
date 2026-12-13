@@ -251,6 +251,26 @@ public class MeshRosterGroup {
         }
     }
 
+    /**
+     * Whether a user is among those the contact list is shared with: everybody when no group is
+     * named, otherwise the members of the named groups. A group that cannot be read admits nobody.
+     */
+    public static boolean inAudience(String visibleTo, JID user) {
+        List<String> audience = parseAudience(visibleTo);
+        if (audience.isEmpty()) return true;
+        GroupManager groups = GroupManager.getInstance();
+        for (String name : audience) {
+            try {
+                if (groups.getGroup(name).isUser(user)) return true;
+            } catch (GroupNotFoundException e) {
+                Log.debug("the contact-list audience names '{}', which does not exist", name);
+            } catch (RuntimeException e) {
+                Log.warn("could not read the '{}' group to check who may search the mesh", name, e);
+            }
+        }
+        return false;
+    }
+
     /** Group names from a comma-separated list; empty means everybody. */
     static List<String> parseAudience(String visibleTo) {
         List<String> names = new ArrayList<>();

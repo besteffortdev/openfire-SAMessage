@@ -6,6 +6,8 @@
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatEgress" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatIngress" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.MeshRosterGroup" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.KnownContact" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.KnownContacts" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport" %>
 <%@ page import="org.jivesoftware.util.JiveGlobals" %>
@@ -13,7 +15,10 @@
 <%@ page import="javax.servlet.http.HttpServletRequest" %>
 <%@ page import="java.net.URLEncoder" %>
 <%@ page import="java.nio.charset.StandardCharsets" %>
+<%@ page import="java.util.ArrayList" %>
+<%@ page import="java.util.Comparator" %>
 <%@ page import="java.util.Date" %>
+<%@ page import="java.util.List" %>
 <%@ page import="java.util.Map" %>
 <%@ include file="samessage-page.jspf" %>
 <%!
@@ -36,6 +41,8 @@
 <%
     boolean save = ParamUtils.getBooleanParameter(request, "save");
     boolean reload = ParamUtils.getBooleanParameter(request, "reload");
+    boolean forget = ParamUtils.getBooleanParameter(request, "forget");
+    boolean forgetAll = ParamUtils.getBooleanParameter(request, "forgetAll");
 
     if (save && manager != null) {
         try {
@@ -62,6 +69,10 @@
             setFlag(request, "retryRooms", SAMessageProperties.RETRY_ROOM_MESSAGES);
             setNumber(request, "retryInterval", SAMessageProperties.RETRY_INTERVAL_SECONDS);
             setNumber(request, "retryWindow", SAMessageProperties.RETRY_WINDOW_SECONDS);
+            setFlag(request, "keepOffline", SAMessageProperties.KEEP_OFFLINE_CONTACTS);
+            setNumber(request, "retentionDays", SAMessageProperties.CONTACT_RETENTION_DAYS);
+            setNumber(request, "holdHours", SAMessageProperties.HOLD_MESSAGES_HOURS);
+            setFlag(request, "search", SAMessageProperties.SEARCH);
             setText(request, "meshTeam", SAMessageProperties.MESH_TEAM);
             // Not stripped, so " (mesh)" can be written; empty means the callsign alone.
             SAMessageProperties.MESH_NICKNAME_SUFFIX.setValue(
@@ -76,6 +87,22 @@
                     : "Settings saved. The bridge is switched off.";
         } catch (RuntimeException e) {
             errorMessage = failure("apply the settings", e);
+        }
+    } else if (forget && manager != null) {
+        try {
+            String uid = ParamUtils.getParameter(request, "uid");
+            successMessage = manager.forgetContact(uid)
+                ? "Forgot the operator. They left contact lists, and any messages held for them went back to their senders."
+                : "That operator is on the air, or was already forgotten, so nothing changed.";
+        } catch (RuntimeException e) {
+            errorMessage = failure("forget the operator", e);
+        }
+    } else if (forgetAll && manager != null) {
+        try {
+            int n = manager.forgetOffAirContacts();
+            successMessage = "Forgot " + n + " operator(s) who were off the air. Operators on the air are kept.";
+        } catch (RuntimeException e) {
+            errorMessage = failure("forget the operators off the air", e);
         }
     } else if (reload && manager != null) {
         try {
@@ -278,13 +305,35 @@
     </form>
 </div>
 
-<% if (manager.getContacts().size() > 0) { %>
+<%
+    // Everyone on the air, then those remembered while off the air, most recently heard first.
+    KnownContacts knownContacts = manager.getKnownContacts();
+    List<KnownContact> offAir = new ArrayList<>();
+    for (KnownContact c : knownContacts.all()) {
+        if (!manager.isOnAir(c.uid)) offAir.add(c);
+    }
+    offAir.sort(Comparator.comparingLong(KnownContact::lastSeen).reversed());
+    var heldStats = manager.heldStats();
+%>
+<% if (manager.getContacts().size() > 0 || !offAir.isEmpty()) { %>
 <br>
 <div class="jive-contentBoxHeader">Contacts on the mesh</div>
 <div class="jive-contentBox">
+    <p>
+        <%= manager.getContacts().size() %> on the air<% if (knownContacts.isEnabled()) { %>,
+        <%= offAir.size() %> off the air and remembered<% } %>.
+        <% if (heldStats.waiting() > 0) { %>
+            <b><%= heldStats.waiting() %></b> message(s) wait for operators to come back.
+        <% } %>
+        <% if (knownContacts.isFull()) { %>
+            <span style="color:#a00">The limit of <%= KnownContacts.MAX_KNOWN %> remembered operators
+            is reached, so newer ones are not kept. Forget some below.</span>
+        <% } %>
+    </p>
     <table class="jive-table" cellpadding="3" cellspacing="0" border="0" width="100%">
         <thead>
-        <tr><th nowrap>Callsign</th><th nowrap>Team</th><th nowrap>Role</th><th nowrap>UID</th><th nowrap>Position</th></tr>
+        <tr><th nowrap>Callsign</th><th nowrap>Team</th><th nowrap>Role</th><th nowrap>UID</th>
+            <th nowrap>Status</th><th nowrap>Held</th><th>&nbsp;</th></tr>
         </thead>
         <tbody>
         <% for (MeshContact contact : manager.getContacts().all()) { %>
@@ -293,11 +342,42 @@
             <td><%= contact.team == null ? "&mdash;" : StringUtils.escapeHTMLTags(contact.team) %></td>
             <td><%= contact.role == null ? "&mdash;" : StringUtils.escapeHTMLTags(contact.role) %></td>
             <td><span class="jive-description"><%= StringUtils.escapeHTMLTags(contact.uid) %></span></td>
-            <td><span class="jive-description"><%= String.format("%.5f, %.5f", contact.lat, contact.lon) %></span></td>
+            <td>On the air <span class="jive-description"><%= String.format("%.5f, %.5f", contact.lat, contact.lon) %></span></td>
+            <td><%= manager.heldFor(contact.uid) %></td>
+            <td>&nbsp;</td>
+        </tr>
+        <% } %>
+        <% for (KnownContact contact : offAir) { %>
+        <tr>
+            <td><%= StringUtils.escapeHTMLTags(contact.displayName()) %></td>
+            <td><%= contact.team() == null ? "&mdash;" : StringUtils.escapeHTMLTags(contact.team()) %></td>
+            <td><%= contact.role() == null ? "&mdash;" : StringUtils.escapeHTMLTags(contact.role()) %></td>
+            <td><span class="jive-description"><%= StringUtils.escapeHTMLTags(contact.uid) %></span></td>
+            <td><span class="jive-description">Off the air, last heard
+                <%= StringUtils.escapeHTMLTags(JiveGlobals.formatDateTime(new Date(contact.lastSeen()))) %></span></td>
+            <td><%= manager.heldFor(contact.uid) %></td>
+            <td nowrap>
+                <form action="samessage-settings.jsp" method="post" style="margin:0">
+                    <input type="hidden" name="csrf" value="<%= csrf == null ? "" : csrf %>">
+                    <input type="hidden" name="forget" value="true">
+                    <input type="hidden" name="uid" value="<%= StringUtils.escapeForXML(contact.uid) %>">
+                    <input type="submit" value="Forget">
+                </form>
+            </td>
         </tr>
         <% } %>
         </tbody>
     </table>
+    <% if (!offAir.isEmpty()) { %>
+    <br>
+    <form action="samessage-settings.jsp" method="post">
+        <input type="hidden" name="csrf" value="<%= csrf == null ? "" : csrf %>">
+        <input type="hidden" name="forgetAll" value="true">
+        <input type="submit" value="Forget everyone off the air">
+        <span class="jive-description">They leave contact lists, and messages held for them go back to
+        their senders. Anyone heard again is remembered again.</span>
+    </form>
+    <% } %>
 </div>
 <% } %>
 
@@ -549,6 +629,61 @@
         </table>
     </div>
 
+    <div class="jive-contentBoxHeader">Operators off the air</div>
+    <div class="jive-contentBox">
+        <table cellpadding="3" cellspacing="0" border="0" width="100%">
+            <tr>
+                <td width="1%" nowrap>
+                    <input type="checkbox" name="keepOffline" id="keepOffline"
+                           <%= SAMessageProperties.KEEP_OFFLINE_CONTACTS.getValue() ? "checked" : "" %>>
+                </td>
+                <td>
+                    <label for="keepOffline"><b>Keep operators in contact lists while they are off the air</b></label><br>
+                    <span class="jive-description">
+                        A radio dropout or a closed ATAK no longer takes an operator away: they stay
+                        in contact lists as unavailable, and one-to-one messages to them wait until
+                        their beacon is heard again. Remembered in Openfire's database across
+                        restarts. Off, operators leave as soon as they go off the air.
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td width="1%" nowrap>&nbsp;</td>
+                <td>
+                    <label for="retentionDays">Forget an operator after</label>
+                    <input type="text" name="retentionDays" id="retentionDays" size="5"
+                           value="<%= SAMessageProperties.CONTACT_RETENTION_DAYS.getValue() %>"> days off the air
+                    <span class="jive-description">(0 = never; forget them by hand above)</span>
+                </td>
+            </tr>
+            <tr>
+                <td width="1%" nowrap>&nbsp;</td>
+                <td>
+                    <label for="holdHours">Return a waiting message to its sender after</label>
+                    <input type="text" name="holdHours" id="holdHours" size="5"
+                           value="<%= SAMessageProperties.HOLD_MESSAGES_HOURS.getValue() %>"> hours
+                    <span class="jive-description">(0 = for as long as the operator is remembered)</span>
+                </td>
+            </tr>
+            <tr><td colspan="2">&nbsp;</td></tr>
+            <tr>
+                <td width="1%" nowrap>
+                    <input type="checkbox" name="search" id="search"
+                           <%= SAMessageProperties.SEARCH.getValue() ? "checked" : "" %>>
+                </td>
+                <td>
+                    <label for="search"><b>Let users search the mesh operators</b></label><br>
+                    <span class="jive-description">
+                        The mesh service also becomes a user directory (XEP-0055), so a client's
+                        user search finds operators by callsign or team, on the air or not. Only
+                        this server's users the contact list is shared with can search it.
+                    </span>
+                </td>
+            </tr>
+        </table>
+    </div>
+
+    <br>
     <div class="jive-contentBoxHeader">One-to-one chat</div>
     <div class="jive-contentBox">
         <table cellpadding="3" cellspacing="0" border="0" width="100%">

@@ -285,3 +285,42 @@ remembered before transmitting, because with loopback or a repeater the echo can
   sharing on while operators are in rooms). Shutdown withdraws occupants before emptying the group.
 - **Belt and braces.** The receive threads and the scheduler's tasks catch `StackOverflowError`, which
   leaves a thread sound, so a recursion anywhere under them costs one frame, not the whole group.
+
+## Operators off the air (0.4.0)
+
+- **Why keep them.** A mesh flaps, and an operator who closes WinTAK stops beaconing. Before 0.4.0
+  they left contact lists the moment their beacon went stale, so a message written a minute later
+  bounced with *not on the air*. Now `KnownContacts` remembers everyone heard, and contact-list
+  membership is everyone on the air plus everyone remembered. Rooms still show only who is on the
+  air: a room roster is a statement about who can hear the room right now.
+- **Who decides.** `MeshPresenceBridge` owns contact-list membership as before. It updates
+  `KnownContacts` on every appearance and change. On expiry it takes a remembered contact out of
+  the rooms only. It listens for forgetting, which takes a contact out of the lists.
+  `MeshContactRegistry` is unchanged and still means "on the air"; everything that transmits asks it.
+- **Mesh addresses, not user accounts.** An operator stays an address on the mesh component. A real
+  Openfire account would need a password, could be logged into, and cannot be created at all
+  through a read-only LDAP user provider, which is what the deployment this was built for uses.
+- **Held messages go through the ordinary path.** On the operator's return, `HeldMessages` hands
+  each message to `DirectMessageBridge.releaseHeld`. That announces the sender, waits for the
+  beacon to settle as a first message always does, transmits, and tracks the message for
+  retransmits and receipts. A message arriving for a contact whose queue is not empty joins the
+  queue, even if the contact is on the air. Otherwise it would overtake.
+  One scheduled task drains the queues; a refusal (for instance the outbound limit) stops it until
+  the next tick, so order is never broken.
+- **Retransmits pause.** `MeshRetryQueue` asks whether the recipient is on the air. While they are
+  not, nothing is sent and the window does not run; on their return what they have not acknowledged
+  goes at the next tick. Bounded by the same `holdMessagesHours`, so a message whose recipient never
+  returns is still given up on.
+- **Storage.** Two tables in Openfire's own database, created by Openfire from
+  `database/samessage_<type>.sql` because plugin.xml declares `databaseKey` `samessage`, version
+  1. No column is called `uid` or `role` (reserved in Oracle and elsewhere). Writes happen off the
+  receive thread: contacts are flushed every minute, and a last-seen time is written only once it
+  has moved five minutes, because retention is counted in days. A held message is written when it is
+  held and deleted when it is sent or returned. Memory stays authoritative; a failed write is logged
+  and costs only what a restart would forget.
+- **Ignored senders are forgotten, not just removed.** Otherwise a TAK Server's relayed users would
+  now stay in contact lists as operators off the air.
+- **Search lives on the mesh component.** A second disco identity, `directory/user`, rather than a
+  separate component: the federation plugin already owns `directory.<domain>`. The form and result
+  fields copy that directory's, because the user's client was changed to search every directory and
+  reads them the same way.

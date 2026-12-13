@@ -16,6 +16,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 - [Admin console reference](#admin-console-reference)
 - [Mesh operators in contact lists](#mesh-operators-in-contact-lists)
 - [One-to-one chat with operators](#one-to-one-chat-with-operators)
+- [Operators off the air](#operators-off-the-air) · [Searching the operators](#searching-the-operators)
 - [Ignoring a TAK Server](#ignoring-a-tak-server)
 - [Declarative config (openfire.xml)](#declarative-config-openfirexml)
 - [Configuration properties](#configuration-properties)
@@ -43,6 +44,13 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
   rosters, online/offline as they come and go, with their ATAK team as their status. Uses
   Openfire's own Contact List (Roster) Sharing; **nothing is written to LDAP or AD**. See
   [Mesh operators in contact lists](#mesh-operators-in-contact-lists).
+- **Operators kept while off the air** — a radio dropout or a closed ATAK no longer takes an
+  operator away: they stay in contact lists as unavailable, and one-to-one messages to them wait
+  and go out, in order, when their beacon is heard again. Remembered in Openfire's own database
+  until an admin-set number of days off the air, or until forgotten by hand. See
+  [Operators off the air](#operators-off-the-air).
+- **Searchable** — optionally, the mesh service is also a user directory (XEP-0055), so a client's
+  user search finds operators by callsign or team, on the air or not.
 - **Named by callsign, not by address** — an operator shows as `BLAZER-mesh` rather than the
   flattened routing address, in contact lists and user cards alike. The suffix is configurable and
   can be emptied.
@@ -93,7 +101,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 
 ```bash
 mvn package             # → target/samessage.jar (the Openfire plugin archive, ~180 KB)
-mvn test                # 246 tests, no server required
+mvn test                # 292 tests, no server required
 mvn -o clean package    # must also pass: offline builds are a supported path
 ```
 
@@ -160,9 +168,9 @@ All three pages are CSRF-protected through the plugin descriptor's `<csrfProtect
 
 ## Mesh operators in contact lists
 
-Switch on *Show mesh operators in users' contact lists* and each operator currently on the air
-appears in ordinary users' rosters, showing as online or offline as they come and go, with their
-ATAK team as their status. Off by default: it writes group membership and changes what every user
+Switch on *Show mesh operators in users' contact lists* and each operator heard on the mesh appears
+in ordinary users' rosters, online while on the air and unavailable while off it, with their ATAK
+team as their status. Off by default: it writes group membership and changes what every user
 on the server sees.
 
 **Naming.** Operators are named by the **callsign** their client beacons — in contact lists and in
@@ -176,10 +184,10 @@ component answers `vcard-temp` and registers a `UserNameProvider` for its domain
 contact list and a user card actually read.
 
 **How the sharing works.** Through Openfire's own Contact List (Roster) Sharing. The plugin owns one
-group — `ATAK Mesh` by default — and keeps its membership equal to exactly the operators on the air.
-Nothing per-user is persisted: a roster item that exists *only* because of a shared group is built
-in memory, so when an operator goes off the air they leave every contact list with nothing left
-behind. `RosterManager` is a `GroupEventListener`, so contacts appear and disappear live with no
+group — `ATAK Mesh` by default — and keeps its membership equal to the operators on the air plus
+those it remembers while they are off it ([Operators off the air](#operators-off-the-air)). Nothing
+per-user is persisted: a roster item that exists *only* because of a shared group is built in
+memory, so when an operator is forgotten they leave every contact list with nothing left behind. `RosterManager` is a `GroupEventListener`, so contacts appear and disappear live with no
 reconnect. The group is swept on start and on stop, because membership is real database state and a
 bridge that died without emptying it would leave contacts in every roster indefinitely.
 
@@ -313,8 +321,11 @@ itself off until switched on.
   Whether ATAK on Android also accepts this form, and whether it keeps a single copy of a
   retransmitted message, is not yet confirmed; the retransmit is the same event, uid and
   `messageId`.
-- Everything is held in memory, so a plugin reload forgets pending retransmits and receipts. Saving
-  the settings does not.
+- **Retransmits wait for an operator who goes off the air.** Nothing is sent to them meanwhile, the
+  time away does not count against the window, and what they have not acknowledged goes again as
+  soon as their beacon is back.
+- Pending retransmits and receipts are held in memory, so a plugin reload forgets them; saving the
+  settings does not. Messages held for an operator off the air are stored, and survive both.
 
 ### Announcing users in bridged rooms
 
@@ -336,6 +347,57 @@ such room, unless a private conversation still holds them.
 
 ---
 
+## Operators off the air
+
+A mesh flaps: radios drop out, and an operator who closes ATAK or WinTAK stops beaconing. With
+*Keep operators in contact lists while they are off the air* (`plugin.samessage.keepOfflineContacts`,
+**on** by default), an operator whose beacon goes stale leaves the bridged rooms but stays in
+contact lists, shown as unavailable, until they are back.
+
+- **Messages wait for them.** A one-to-one message to an operator off the air is held, and sent as
+  soon as their beacon is heard again, in the order the messages were written. It then goes through
+  the ordinary path: the sender is announced first (with the [200 ms wait](#two-things-to-know) if
+  that took a new beacon), and it is retransmitted until read. A message sent while earlier ones
+  are still waiting queues behind them, so none overtakes another.
+- **Waiting is bounded.** A message that waits longer than *Return a waiting message to its sender
+  after* (`holdMessagesHours`, 72) goes back to its sender as an error saying so; `0` waits for as
+  long as the operator is remembered. At most 100 messages wait for one operator and 1,000 in all;
+  one more is refused at once, with an error, rather than dropped later.
+- **Forgetting.** An operator is forgotten after *Forget an operator after* days off the air
+  (`contactRetentionDays`, `0` = never, the default), or by hand with **Forget** or **Forget everyone
+  off the air** in the contacts table on the settings page. A forgotten operator leaves contact
+  lists, and any message still waiting for them goes back to its sender. Anyone heard again is
+  remembered again. An operator on the air is never forgotten.
+- **A rename while away is followed.** An operator who comes back under a new callsign replaces the
+  old contact-list entry rather than appearing twice.
+- **Stored in Openfire's database**, in two tables Openfire creates the first time it loads 0.4.0
+  (`ofSAMsgContact` and `ofSAMsgHeld`; scripts for every database Openfire supports are in
+  `database/`). Remembered operators and waiting messages survive restarts. Last-heard times are
+  written at most every five minutes per operator.
+- At most 1,000 operators are remembered. Past that, a newcomer is treated as before 0.4.0: in
+  contact lists while on the air, gone when off it.
+
+Switched off, operators leave contact lists as soon as they go off the air, those remembered are
+forgotten, and a message to an operator off the air is refused with *that operator is not on the
+air*, as before 0.4.0. The bridge does not create Openfire user accounts for operators: they stay
+addresses on the mesh component, which needs no password, cannot log in, and works with a
+read-only LDAP user provider.
+
+### Searching the operators
+
+With *Let users search the mesh operators* (`plugin.samessage.search`, off by default), the mesh
+service `mesh.<domain>` also presents itself as a user directory (XEP-0055, disco identity
+`directory/user`). A client's user search then finds operators by callsign or team, on the air or
+remembered, with their status: *On the air*, or when they were last heard. The form and results
+match the sister federation plugin's directory: one search field, blank or `*` for everyone, a data
+form or the legacy fields, at most 200 matches.
+
+Only this server's own users may search, and of those only the ones the contact list is shared with
+(*Visible to*); anyone else gets `forbidden`. Clients that use only the first user directory the
+server lists (usually `search.<domain>`) will not find it until they search every one.
+
+---
+
 ## Ignoring a TAK Server
 
 A TAK Server with a static subscription onto the mesh relays all its users' beacons and chat, and
@@ -348,8 +410,8 @@ that address in **Ignore CoT from** on the settings page (`plugin.samessage.igno
 - Everything from a matching sender is dropped before the bridge looks at it: beacons, GeoChat,
   receipts and protocol-version announcements, so an XML-only relay cannot force the mesh back to
   XML either. Frames arriving on the unicast reply port are filtered the same way.
-- On save, contacts already heard from a newly ignored sender are removed at once, rather than
-  lingering in rosters until their beacons go stale.
+- On save, contacts already heard from a newly ignored sender are removed and forgotten at once,
+  rather than lingering in rosters, on the air or off it.
 - The settings page counts the messages dropped since the plugin started.
 
 This filters by the packet's sender, not by what the CoT claims, so it also ignores any genuine
@@ -383,6 +445,7 @@ file** is pressed on the settings page.
               staleSeconds="180" activeTtlSeconds="900" firstMessageDelayMillis="200"/>
     <delivery receipts="true" retryUntilRead="true" retryRooms="false"
               retryIntervalSeconds="20" retryWindowSeconds="1800"/>
+    <contacts keepOffline="true" retentionDays="0" holdMessagesHours="72" search="false"/>
     <defaults direction="BOTH" occupants="true">
       <rule pattern="cyan-*" chatroom="Cyan"/>
       <rule pattern="mesh-*" chatroom="All Chat Rooms"/>
@@ -417,6 +480,8 @@ to `openfire.log`. It never stops the rest of the block from being applied.
 | `<behaviour>` | Wire format, rate limit, and the identity markers stamped on outbound traffic. `announceSeconds` here is the TAK protocol-version broadcast, not contact announcement. |
 | `<roster>` | *Contact lists* — how the mesh appears inside Openfire. Carries `directMessages` too, which has lived there since it was added. `visibleTo=""` is meaningful (everybody) and different from unset. |
 | `<presence>` | The other direction — how this server appears **on** the mesh: whether users are announced at all, under what team and role, and for how long. |
+| `<delivery>` | Receipts and retransmits. |
+| `<contacts>` | Operators off the air: whether they are kept, for how many days, how long messages wait for them, and search. |
 | `<defaults>` / `<rooms>` | Room-creation rules and explicit per-room bindings. |
 
 `team` is checked against ATAK's fixed palette and stored in the client's own spelling, so
@@ -463,6 +528,10 @@ ones marked **UI** additionally have a field on an admin page.
 | `plugin.samessage.retryRoomMessages` | `false` | UI | Retransmit room messages too, until anyone's read receipt arrives. |
 | `plugin.samessage.retryIntervalSeconds` | `20` | UI | Wait before the first retransmit (5–600); doubles after each, up to five minutes. |
 | `plugin.samessage.retryWindowSeconds` | `1800` | UI | How long to keep retransmitting before giving up (60–86400). |
+| `plugin.samessage.keepOfflineContacts` | `true` | UI | Keep operators in contact lists, as unavailable, while off the air, and hold messages to them until they are back. See [Operators off the air](#operators-off-the-air). |
+| `plugin.samessage.contactRetentionDays` | `0` | UI | Days off the air before an operator is forgotten (0–3650); `0` keeps them until forgotten by hand. |
+| `plugin.samessage.holdMessagesHours` | `72` | UI | Hours a message waits for its operator before it returns to its sender (0–8760); `0` waits as long as the operator is remembered. |
+| `plugin.samessage.search` | `false` | UI | Answer user searches (XEP-0055) over every known operator. See [Searching the operators](#searching-the-operators). |
 | `plugin.samessage.meshPresenceRooms` | `false` | UI | Also announce this server's users while they are in a room that relays onto the mesh. Needs `meshPresence`. See [Announcing users in bridged rooms](#announcing-users-in-bridged-rooms). |
 | `plugin.samessage.meshTeam` | `White` | UI | ATAK team announced users join — one of ATAK's fixed palette. Its real purpose is map hygiene: pick a team no operator uses and they can hide it. |
 | `plugin.samessage.meshRole` | `Team Member` | | Role shown against announced users. Cosmetic, but ATAK expects the attribute. |
@@ -489,6 +558,9 @@ a glance:
 | **Bounded contact tracking** | At most 500 mesh contacts and 1,000 protocol peers are tracked; past that, newcomers are refused rather than established contacts evicted. One beacon keeps a contact alive for at most an hour plus the grace period, however far out its stale time is. |
 | **Bounded retransmits** | On by default but only for one-to-one chat, which ships off; room messages are not retransmitted unless switched on. At most 500 messages await a receipt, each for at most the retry window, at a doubling interval, and retransmits yield to the outbound rate limit. |
 | **Bounded announcements** | At most 200 users announced, only while actually in a conversation (each expiring on its own TTL) or, if `meshPresenceRooms` is on, in a room that relays onto the mesh. The account directory is never beaconed. |
+| **Bounded waiting** | At most 1,000 operators remembered, 100 messages waiting for one operator and 1,000 in all, each for at most `holdMessagesHours`; a message refused or given up on goes back to its sender with an error, never silently. |
+| **Search for local users only** | Off by default. When on, only this server's users who can see the contact list may search; others get `forbidden`. |
+| **Stored data** | Remembered operators (UID, callsign, team, role, first and last heard) and waiting messages (the whole stanza, body included) are kept in Openfire's database until sent, returned or forgotten. Nothing else the bridge handles is stored. |
 | **Ignored senders** | `ignoredSources` drops every frame from the listed addresses or subnets before any processing, on the multicast groups and the unicast port alike. Literal addresses only, never resolved through DNS. |
 | **Loop prevention** | Own-UID prefix, `<_flow-tags_>` marker, and recently-seen UID suppression — any one of which stops an echo. |
 | **Nothing written to LDAP/AD** | The plugin's own group holds the contacts; LDAP groups are named only as the *audience*. The group provider is left exactly as configured. |
@@ -616,10 +688,14 @@ src/main/java/.../samessage/
     UnicastCotServer                     TCP 4242, where operators' replies arrive
     ProtocolNegotiator                   TakControl, version selection
   mesh/                                  contact registry and expiry
+    KnownContacts, KnownContact          operators remembered while off the air
+    ContactStore, DbContactStore         storage for both, in Openfire's database
   bridge/
     GeoChatIngress, GeoChatEgress        room traffic, both directions
     DirectMessageBridge                  one-to-one chat, both directions
     MeshComponent                        the mesh.<domain> XMPP component
+    HeldMessages                         messages waiting for an operator off the air
+    MeshSearch                           the XEP-0055 search over known operators
     MeshRosterGroup                      the shared group behind contact lists
     MeshContactBeacon                    announces XMPP users onto the mesh
     MeshPresenceBridge, MucInjector      who occupies which room, and the mechanics
@@ -628,8 +704,9 @@ src/main/resources/
   plugin.xml                             Openfire plugin descriptor
   readme.html                            in-console usage documentation
   samessage_i18n.properties              property descriptions (PropertyBundleTest enforces them)
+src/main/database/                       schema scripts Openfire runs when it first loads the plugin
 src/main/webapp/                         three admin console JSPs
-src/test/java/                           246 tests, no server required
+src/test/java/                           292 tests, no server required
 docs/
   java-code-standards.md                 the standard this repo is reviewed against
   design-notes.md                        why the code is the way it is
@@ -679,7 +756,12 @@ Open items:
 3. **Contact lists on an LDAP-backed server** need `HybridGroupProvider` chained in before the
    plugin's group can be created; until then the settings page reports it rather than failing
    silently. See [With LDAP or Active Directory](#with-ldap-or-active-directory).
-4. **The multicast ports are bound to the wildcard address.** UDP 6969 and 17012 accept unicast
+4. **Operators off the air and search** (0.4.0): the schema installs on PostgreSQL and operators
+   are stored, confirmed on the deployment this was built for. Still to confirm against live
+   clients: that a message held while WinTAK was closed arrives when it is reopened, and that a
+   client's user search finds the operators. The other database scripts are tested only on
+   HSQLDB.
+5. **The multicast ports are bound to the wildcard address.** UDP 6969 and 17012 accept unicast
    datagrams arriving on *any* interface, not only the mesh one, so firewall them to the mesh
    interface on a multi-homed host. Unlike TCP 4242, they cannot simply be bound to one address
    without losing multicast reception on some stacks.

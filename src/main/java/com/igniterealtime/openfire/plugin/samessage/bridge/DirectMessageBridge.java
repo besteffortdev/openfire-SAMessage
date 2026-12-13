@@ -3,6 +3,8 @@ package com.igniterealtime.openfire.plugin.samessage.bridge;
 import com.igniterealtime.openfire.plugin.samessage.LogSafe;
 import com.igniterealtime.openfire.plugin.samessage.SAMessageProperties;
 import com.igniterealtime.openfire.plugin.samessage.cot.GeoChatMessage;
+import com.igniterealtime.openfire.plugin.samessage.mesh.KnownContact;
+import com.igniterealtime.openfire.plugin.samessage.mesh.KnownContacts;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContactRegistry;
 import org.jivesoftware.openfire.XMPPServer;
@@ -13,13 +15,16 @@ import org.xmpp.packet.Message;
 import org.xmpp.packet.PacketError;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 
 /**
  * One-to-one chat between XMPP users and mesh operators. Outbound messages go out as directed
@@ -42,6 +47,8 @@ public class DirectMessageBridge implements MeshDirectory {
 
     /** Runs messages held back behind a first beacon; null sends everything at once. */
     private volatile ScheduledExecutorService scheduler;
+    private volatile KnownContacts known;
+    private volatile HeldMessages held;
     private volatile long firstMessageDelayMillis;
 
     /**
@@ -85,35 +92,128 @@ public class DirectMessageBridge implements MeshDirectory {
         orphaned.forEach(this::release);
     }
 
-    /**
-     * The operator behind {@code <callsign>@mesh.<domain>}, matched on the JID node recomputed from
-     * each contact, since the node is a lossy rendering of the callsign. A resource, when present,
-     * picks between operators who share a callsign; otherwise the first match wins.
-     */
-
     /** Wires up delivery assurance; either may be null, which leaves that direction as plain delivery. */
     public void setDeliveryAssurance(MeshRetryQueue retries, XmppReadTracker reads) {
         this.retries = retries;
         this.reads = reads;
     }
 
+    /** Wires up the operators kept while off the air and the messages waiting for them; either may be null. */
+    public void setKnownContacts(KnownContacts known, HeldMessages held) {
+        this.known = known;
+        this.held = held;
+    }
+
+    /**
+     * The operator behind {@code <callsign>@mesh.<domain>}, matched on the JID node recomputed from
+     * each contact, since the node is a lossy rendering of the callsign. A resource, when present,
+     * picks between operators who share a callsign; otherwise the first match wins.
+     */
     @Override
     public MeshContact lookup(JID meshJid) {
+        return match(meshJid, contacts.all(), c -> c.uid, MeshContact::displayName);
+    }
+
+    /** The remembered operator behind a mesh address, by the same rule as {@link #lookup}; null if none. */
+    public KnownContact knownFor(JID meshJid) {
+        KnownContacts k = known;
+        return k == null ? null : match(meshJid, k.all(), c -> c.uid, KnownContact::displayName);
+    }
+
+    private static <T> T match(JID meshJid, Collection<T> candidates,
+                               Function<T, String> uidOf, Function<T, String> nameOf) {
         if (meshJid == null || meshJid.getNode() == null) return null;
 
         String node = meshJid.getNode();
         String resource = meshJid.getResource();
-        MeshContact firstMatch = null;
+        T firstMatch = null;
 
-        for (MeshContact contact : contacts.all()) {
-            if (!node.equals(MeshComponent.nodeFor(contact.uid, contact.displayName()))) continue;
+        for (T candidate : candidates) {
+            String uid = uidOf.apply(candidate);
+            if (!node.equals(MeshComponent.nodeFor(uid, nameOf.apply(candidate)))) continue;
             if (resource != null && !resource.isBlank()) {
-                if (resource.equals(MeshComponent.resourceFor(contact.uid))) return contact;
+                if (resource.equals(MeshComponent.resourceFor(uid))) return candidate;
                 continue;
             }
-            if (firstMatch == null) firstMatch = contact;
+            if (firstMatch == null) firstMatch = candidate;
         }
         return firstMatch;
+    }
+
+    @Override
+    public Hold holdForReturn(JID meshJid, Message message) {
+        HeldMessages queue = held;
+        if (queue == null) return Hold.UNKNOWN;
+        MeshContact live = lookup(meshJid);
+        String uid = live != null ? live.uid : null;
+        if (uid == null) {
+            KnownContact remembered = knownFor(meshJid);
+            if (remembered == null) return Hold.UNKNOWN;
+            uid = remembered.uid;
+        }
+        return queue.hold(uid, message) == HeldMessages.Outcome.HELD ? Hold.HELD : Hold.FULL;
+    }
+
+    @Override
+    public boolean hasHeld(MeshContact contact) {
+        HeldMessages queue = held;
+        return queue != null && contact != null && queue.hasHeld(contact.uid);
+    }
+
+    @Override
+    public String knownName(JID meshJid) {
+        KnownContact remembered = knownFor(meshJid);
+        return remembered == null ? null : remembered.displayName();
+    }
+
+    @Override
+    public boolean searchEnabled() {
+        return SAMessageProperties.SEARCH.getValue();
+    }
+
+    /** This server's users, and of those only the ones the contact list is shared with. */
+    @Override
+    public boolean maySearch(JID user) {
+        if (user == null || user.getNode() == null) return false;
+        try {
+            if (!XMPPServer.getInstance().isLocal(user)) return false;
+        } catch (RuntimeException e) {
+            return false;
+        }
+        return MeshRosterGroup.inAudience(SAMessageProperties.ROSTER_VISIBLE_TO.getValue(), user);
+    }
+
+    /** Everyone on the air, and everyone remembered, once each. */
+    @Override
+    public List<MeshSearch.Entry> searchable() {
+        Map<String, MeshSearch.Entry> byUid = new LinkedHashMap<>();
+        for (MeshContact c : contacts.all()) {
+            JID jid = injector == null ? null : injector.jidFor(c.uid, c.displayName());
+            if (jid != null) byUid.put(c.uid, new MeshSearch.Entry(jid.toBareJID(), c.displayName(), c.team, true, c.lastSeen));
+        }
+        KnownContacts k = known;
+        if (k != null) {
+            for (KnownContact c : k.all()) {
+                if (byUid.containsKey(c.uid)) continue;
+                JID jid = injector == null ? null : injector.jidFor(c.uid, c.displayName());
+                if (jid != null) byUid.put(c.uid, new MeshSearch.Entry(jid.toBareJID(), c.displayName(), c.team(), false, c.lastSeen()));
+            }
+        }
+        return new ArrayList<>(byUid.values());
+    }
+
+    /**
+     * Sends one message that waited for its operator to come back. Its sender is announced first, and
+     * if that took a new beacon the message waits for it to settle, as a first message always does.
+     */
+    public HeldMessages.Result releaseHeld(MeshContact recipient, Message stanza) {
+        JID sender = stanza.getFrom();
+        if (sender == null || stanza.getBody() == null) return HeldMessages.Result.SENT;   // nothing to send
+        if (beacon != null && beacon.markActive(sender.asBareJID()) && firstMessageDelayMillis > 0) {
+            return HeldMessages.Result.WAIT;
+        }
+        return transmitAndTrack(sender, recipient, stanza.getBody(), stanza)
+            ? HeldMessages.Result.SENT : HeldMessages.Result.RETRY_LATER;
     }
 
     @Override
@@ -224,7 +324,7 @@ public class DirectMessageBridge implements MeshDirectory {
         GeoChatMessage sent = transmit(sender, recipient, body);
         if (sent == null) return false;
         MeshRetryQueue queue = retries;
-        if (queue != null && stanza != null) queue.trackDirect(sent, MeshRetryQueue.Origin.of(stanza));
+        if (queue != null && stanza != null) queue.trackDirect(sent, MeshRetryQueue.Origin.of(stanza), recipient.uid);
         return true;
     }
 
