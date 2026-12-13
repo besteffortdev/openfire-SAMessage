@@ -1,11 +1,13 @@
 package com.igniterealtime.openfire.plugin.samessage.bridge;
 
+import com.igniterealtime.openfire.plugin.samessage.LogSafe;
 import com.igniterealtime.openfire.plugin.samessage.SAMessageProperties;
 import com.igniterealtime.openfire.plugin.samessage.cot.CotEvent;
 import com.igniterealtime.openfire.plugin.samessage.cot.CotXml;
 import com.igniterealtime.openfire.plugin.samessage.cot.GeoChatMessage;
 import com.igniterealtime.openfire.plugin.samessage.cot.TakFrame;
 import com.igniterealtime.openfire.plugin.samessage.cot.TakMessage;
+import com.igniterealtime.openfire.plugin.samessage.mesh.RelayedIdentities;
 import com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport;
 import com.igniterealtime.openfire.plugin.samessage.net.ProtocolNegotiator;
 import com.igniterealtime.openfire.plugin.samessage.net.UnicastCotServer;
@@ -27,7 +29,9 @@ import java.util.function.Supplier;
 /**
  * Announces XMPP users on the mesh as ATAK contacts: while they are in a private conversation, and,
  * when switched on, while they occupy a bridged room. Beacons carry no position and go out at the
- * negotiated TAK protocol version, so a protobuf mesh receives them as protobuf.
+ * negotiated TAK protocol version, so a protobuf mesh receives them as protobuf. A user who sends as
+ * an operator a TAK Server relays is not announced as a contact of their own; while they are in a
+ * conversation, that operator's relayed beacon is re-sent with the bridge as its reply address.
  */
 public class MeshContactBeacon {
 
@@ -55,6 +59,12 @@ public class MeshContactBeacon {
 
     /** Bare JIDs announced because they occupy a bridged room. */
     private final Set<JID> inRooms = ConcurrentHashMap.newKeySet();
+
+    /** Relayed operator UID → when a user last conversed as them; their beacon is re-sent meanwhile. */
+    private final Map<String, Long> relayedActive = new ConcurrentHashMap<>();
+
+    /** Relayed operator UID → the {@code time} of the last relayed beacon copied, so an echo of our copy is not copied. */
+    private final Map<String, Long> lastCopied = new ConcurrentHashMap<>();
 
     /** Who occupies a bridged room right now; supplied by the manager, which can see MUC. */
     private volatile Supplier<Collection<JID>> roomOccupants = List::of;
@@ -121,8 +131,12 @@ public class MeshContactBeacon {
      * @return true if this call beaconed a newly announced user
      */
     public boolean markActive(JID user) {
-        if (user == null || !isEnabled()) return false;
+        if (user == null) return false;
         JID bare = user.asBareJID();
+        // Ahead of the switch: a relayed operator's beacon is the TAK Server's, not an announcement.
+        RelayedIdentities.Identity relayed = egress.relayedIdentityOf(bare);
+        if (relayed != null) return markRelayedActive(relayed);
+        if (!isEnabled()) return false;
 
         synchronized (lock) {
             boolean wasAnnounced = isAnnounced(bare);
@@ -143,6 +157,105 @@ public class MeshContactBeacon {
     }
 
     /**
+     * Records that a user is conversing as a relayed operator. The first time, the operator's latest
+     * relayed beacon goes out at once with the bridge as its reply address, so the operator's reply
+     * comes here rather than to a TAK Server the mesh cannot reach.
+     *
+     * @return true if this call sent that beacon
+     */
+    private boolean markRelayedActive(RelayedIdentities.Identity relayed) {
+        if (relayedActive.put(relayed.uid(), System.currentTimeMillis()) != null) return false;
+        Log.info("re-sending the relayed beacon of {} with this bridge as its reply address", relayed);
+        return copy(relayed.beacon());
+    }
+
+    /**
+     * Re-sends a beacon a TAK Server just relayed, with the bridge as reply address, if a user is
+     * conversing as that operator or is online with the operator's callsign as nickname. Sent
+     * straight after the original, so it is the one ATAK keeps.
+     */
+    public void onRelayedBeacon(CotEvent beacon) {
+        if (beacon == null || beacon.uid == null) return;
+        // Claimed while the user is online, so the operator can be written to before the user writes.
+        JID online = egress.onlineUserFor(beacon.uid);
+        if (online != null && relayedActive.put(beacon.uid, System.currentTimeMillis()) == null) {
+            Log.info("re-sending the relayed beacon of {} with this bridge as its reply address — {} is online",
+                LogSafe.text(beacon.uid), online);
+        }
+        if (!relayedActive.containsKey(beacon.uid)) return;
+        // The same time again is our own copy coming back through the TAK Server.
+        Long previous = lastCopied.put(beacon.uid, beacon.sendTime);
+        if (previous != null && previous == beacon.sendTime) return;
+        copy(beacon);
+    }
+
+    /** Whether this relayed operator's beacons are being re-sent with the bridge as reply address. */
+    public boolean isCopying(String uid) {
+        return uid != null && relayedActive.containsKey(uid);
+    }
+
+    /** Sends a relayed beacon with only the reply address changed, and our marker added; true if it left. */
+    boolean copy(CotEvent original) {
+        String endpoint = endpoint();
+        if (original == null || !onAir() || NO_ENDPOINT.equals(endpoint)) return false;
+        CotEvent copy = withEndpoint(original, endpoint, flowTag);
+        lastCopied.put(original.uid, original.sendTime);
+        return transmit(copy, LogSafe.text(original.uid));
+    }
+
+    /** A copy of a beacon whose contact is reached at this endpoint; position and times are kept. */
+    static CotEvent withEndpoint(CotEvent original, String endpoint, String flowTag) {
+        CotEvent copy = new CotEvent();
+        copy.version = original.version;
+        copy.type = original.type;
+        copy.uid = original.uid;
+        copy.how = original.how;
+        copy.access = original.access;
+        copy.qos = original.qos;
+        copy.opex = original.opex;
+        copy.sendTime = original.sendTime;
+        copy.startTime = original.startTime;
+        copy.staleTime = original.staleTime;
+        copy.lat = original.lat;
+        copy.lon = original.lon;
+        copy.hae = original.hae;
+        copy.ce = original.ce;
+        copy.le = original.le;
+        Element detail = original.detail == null ? DocumentHelper.createElement("detail") : original.detail.createCopy();
+        Element contact = detail.element("contact");
+        if (contact == null) contact = detail.addElement("contact");
+        contact.addAttribute("endpoint", endpoint);
+        if (flowTag != null && !flowTag.isEmpty()) {
+            Element flowTags = detail.element("_flow-tags_");
+            if (flowTags == null) flowTags = detail.addElement("_flow-tags_");
+            flowTags.addAttribute(flowTag, CotXml.formatTime(System.currentTimeMillis()));
+        }
+        copy.detail = detail;
+        return copy;
+    }
+
+    /**
+     * Stops re-sending relayed beacons for conversations quiet longer than the TTL, or all of them once
+     * sending as relayed operators is off; the TAK Server's own beacons then stand.
+     */
+    private void expireRelayed() {
+        long expiry = System.currentTimeMillis() - (activeTtlSeconds * 1000L);
+        boolean off = !egress.relayedEnabled();
+        relayedActive.entrySet().removeIf(entry -> {
+            if (!off && entry.getValue() >= expiry) return false;
+            lastCopied.remove(entry.getKey());
+            if (off) {
+                Log.info("no longer re-sending the relayed beacon of {} — sending as relayed operators is off",
+                    LogSafe.text(entry.getKey()));
+            } else {
+                Log.info("no longer re-sending the relayed beacon of {} — the conversation has been quiet for {}s",
+                    LogSafe.text(entry.getKey()), activeTtlSeconds);
+            }
+            return true;
+        });
+    }
+
+    /**
      * Brings the room announcements in line with who is in a bridged room now: a newcomer is beaconed
      * at once, and someone who has left every bridged room is withdrawn unless a conversation holds them.
      */
@@ -156,10 +269,12 @@ public class MeshContactBeacon {
     /** Re-announces every announced user and expires those who have gone. Runs on the scheduler. */
     public void beacon() {
         synchronized (lock) {
+            expireRelayed();
             if (!isEnabled()) {
                 if (!active.isEmpty() || !inRooms.isEmpty()) withdrawAllLocked();
                 return;
             }
+            withdrawRelayed();
             Set<JID> justSent = reconcileRooms();
             expireConversations();
             for (JID user : announced()) {
@@ -181,6 +296,22 @@ public class MeshContactBeacon {
         }
         active.clear();
         inRooms.clear();
+        // Relayed operators are neither withdrawn, which would take them off the map, nor forgotten:
+        // a settings save must not cut off the operator's reply mid-conversation.
+    }
+
+    /**
+     * Withdraws users announced before a TAK Server relayed their operator identity, so the mesh does
+     * not keep a second contact for them.
+     */
+    private void withdrawRelayed() {
+        for (JID user : announced()) {
+            if (!egress.sendsAsRelayed(user)) continue;
+            active.remove(user);
+            inRooms.remove(user);
+            Log.info("no longer announcing {} on the mesh — they send as an operator a TAK Server relays", user);
+            send(user, 0);
+        }
     }
 
     /** Returns the users it beaconed, so the sweep that called it does not send them twice. */
@@ -199,6 +330,7 @@ public class MeshContactBeacon {
         int refused = 0;
         for (JID user : present) {
             if (inRooms.contains(user)) continue;
+            if (egress.sendsAsRelayed(user)) continue;
             boolean wasAnnounced = active.containsKey(user);
             if (!wasAnnounced && announced().size() >= MAX_ANNOUNCED) {
                 refused++;
@@ -275,17 +407,28 @@ public class MeshContactBeacon {
             CotEvent event = contactEvent(user, stale);
             // Recognise our own beacon if it echoes back, or our users would come back as mesh contacts.
             loopGuard.remember(event.uid);
-
-            byte[] payload = TakFrame.encode(negotiator.negotiatedVersion(), TakMessage.of(event));
-            if (payload.length == 0 || !transport.send(MulticastTransport.Channel.SA, payload)) {
-                failures.incrementAndGet();
-                return;
-            }
-            beacons.incrementAndGet();
+            transmit(event, user);
         } catch (RuntimeException e) {
             // One user's beacon failing must not stop the others, or the sweep that sends them.
             failures.incrementAndGet();
             Log.warn("could not beacon {} onto the mesh", user, e);
+        }
+    }
+
+    /** Encodes an event at the negotiated version and sends it on the SA group; true if it left. */
+    private boolean transmit(CotEvent event, Object whom) {
+        try {
+            byte[] payload = TakFrame.encode(negotiator.negotiatedVersion(), TakMessage.of(event));
+            if (payload.length == 0 || !transport.send(MulticastTransport.Channel.SA, payload)) {
+                failures.incrementAndGet();
+                return false;
+            }
+            beacons.incrementAndGet();
+            return true;
+        } catch (RuntimeException e) {
+            failures.incrementAndGet();
+            Log.warn("could not beacon {} onto the mesh", whom, e);
+            return false;
         }
     }
 

@@ -320,6 +320,27 @@ remembered before transmitting, because with loopback or a repeater the echo can
   and costs only what a restart would forget.
 - **Ignored senders are forgotten, not just removed.** Otherwise a TAK Server's relayed users would
   now stay in contact lists as operators off the air.
+- **TAK Servers have their own list (0.4.2).** In 0.4.1 the relayed identities came from
+  `ignoredSources`, so one field both dropped traffic and named the TAK Server, which the settings
+  page could not make clear. `takServers` is now the trusted list; `ignoredSources` is a plain filter
+  again. An address in both counts as a TAK Server (`SourcePolicy`), so a configuration that still
+  lists the server as ignored keeps working once it is added.
+- **Relayed identities come from listed TAK Servers only.** Trusting the mesh as well would let
+  anyone on the radio beacon an XMPP user's callsign and speak as them. The match is on the nickname the client publishes to PEP (XEP-0172), which is where
+  Conversations and TAKconvo put it, then the vCard `NICKNAME`. On an LDAP server the vCard is
+  read-only and mapped from directory attributes, so a nickname set in the client never reaches it;
+  the first live test failed on exactly that. Both lookups are served from Openfire's caches.
+- **Replies come through the bridge, by copying the relayed beacon.** The first build left replies
+  to the TAK Server; on the lab WinTAK received HUGO's message and could not answer, because the
+  relayed endpoint `*:-1:stcp` needs a server connection a mesh-only client lacks. A beacon of the
+  bridge's own under HUGO's UID would have moved him to no position between relayed beacons, so the
+  bridge re-sends each relayed beacon instead, unchanged but for the endpoint, straight after the
+  original, while the user is signed in or conversing. The lab first copied only during a
+  conversation, and WinTAK could not write to HUGO until the user had written; being signed in now
+  claims the operator, the online users' nicknames read at most every 30 s. A copy is recognised coming back by our flow tag and by
+  the original's time, so it cannot loop through the TAK Server. A relayed UID is never withdrawn.
+- **A relayed UID addresses a user only as a private conversation's id.** Team chat names every team
+  member in `chatgrp`; matching relayed UIDs there would turn a team message into a private one.
 - **Search lives on the mesh component.** A second disco identity, `directory/user`, rather than a
   separate component: the federation plugin already owns `directory.<domain>`. The form and result
   fields copy that directory's, because the user's client was changed to search every directory and

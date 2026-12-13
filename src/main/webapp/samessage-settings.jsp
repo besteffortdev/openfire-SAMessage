@@ -1,16 +1,19 @@
 <%-- Server-wide bridge settings and live status. --%>
 <%@ page contentType="text/html;charset=UTF-8" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.RoomBinding" %>
-<%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageFileConfig" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageProperties" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatEgress" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatIngress" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.MeshRosterGroup" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.cot.CotXml" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.KnownContact" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.KnownContacts" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.RelayedIdentities" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport" %>
+<%@ page import="org.dom4j.Element" %>
 <%@ page import="org.jivesoftware.util.JiveGlobals" %>
+<%@ page import="org.xmpp.packet.JID" %>
 <%@ page import="org.jivesoftware.util.SystemProperty" %>
 <%@ page import="javax.servlet.http.HttpServletRequest" %>
 <%@ page import="java.net.URLEncoder" %>
@@ -40,7 +43,6 @@
 %>
 <%
     boolean save = ParamUtils.getBooleanParameter(request, "save");
-    boolean reload = ParamUtils.getBooleanParameter(request, "reload");
     boolean forget = ParamUtils.getBooleanParameter(request, "forget");
     boolean forgetAll = ParamUtils.getBooleanParameter(request, "forgetAll");
 
@@ -55,6 +57,8 @@
             setNumber(request, "ttl", SAMessageProperties.TTL);
             setFlag(request, "loopback", SAMessageProperties.LOOPBACK);
             setText(request, "ignoredSources", SAMessageProperties.IGNORED_SOURCES);
+            setText(request, "takServers", SAMessageProperties.TAK_SERVERS);
+            setFlag(request, "relayedIdentities", SAMessageProperties.RELAYED_IDENTITIES);
             setText(request, "protocol", SAMessageProperties.PROTOCOL_VERSION);
             setNumber(request, "egressRate", SAMessageProperties.EGRESS_MAX_PER_MINUTE);
             setNumber(request, "grace", SAMessageProperties.CONTACT_STALE_GRACE_SECONDS);
@@ -63,10 +67,8 @@
             setText(request, "rosterVisibleTo", SAMessageProperties.ROSTER_VISIBLE_TO);
             setFlag(request, "directMessages", SAMessageProperties.DIRECT_MESSAGES);
             setFlag(request, "meshPresence", SAMessageProperties.MESH_PRESENCE);
-            setFlag(request, "meshPresenceRooms", SAMessageProperties.MESH_PRESENCE_ROOMS);
             setFlag(request, "receipts", SAMessageProperties.RECEIPTS);
             setFlag(request, "retryUntilRead", SAMessageProperties.RETRY_UNTIL_READ);
-            setFlag(request, "retryRooms", SAMessageProperties.RETRY_ROOM_MESSAGES);
             setNumber(request, "retryInterval", SAMessageProperties.RETRY_INTERVAL_SECONDS);
             setNumber(request, "retryWindow", SAMessageProperties.RETRY_WINDOW_SECONDS);
             setFlag(request, "keepOffline", SAMessageProperties.KEEP_OFFLINE_CONTACTS);
@@ -104,24 +106,6 @@
         } catch (RuntimeException e) {
             errorMessage = failure("forget the operators off the air", e);
         }
-    } else if (reload && manager != null) {
-        try {
-            SAMessageFileConfig.IngestResult r = manager.reloadConfigFile();
-            if (!r.blockPresent()) {
-                successMessage = "There is no <samessage> block in "
-                    + manager.getFileConfig().configFile() + ", so nothing was applied.";
-            } else if (r.changes() == 0) {
-                successMessage = "The configuration file was read. It already agrees with this "
-                    + "server, so nothing changed.";
-            } else {
-                successMessage = "Applied from the configuration file: " + r.settingsUpdated()
-                    + " setting(s), " + r.roomsAdded() + " room(s) added, " + r.roomsUpdated()
-                    + " room(s) updated" + (r.rulesUpdated() > 0 ? ", creation rules replaced" : "")
-                    + ".";
-            }
-        } catch (RuntimeException e) {
-            errorMessage = failure("read the configuration file", e);
-        }
     }
 %>
 <html>
@@ -142,6 +126,8 @@
     conversation from that room's <b>ATAK Bridge</b> page.
 </p>
 
+<%-- Everything in here is read-only and refreshed every 5 seconds by the script at the end. --%>
+<div id="samessage-live">
 <div class="jive-contentBoxHeader">Status</div>
 <div class="jive-contentBox">
     <table cellpadding="3" cellspacing="0" border="0" width="100%">
@@ -247,65 +233,6 @@
 </div>
 
 <%
-    SAMessageFileConfig fileConfig = manager.getFileConfig();
-    SAMessageFileConfig.IngestResult ingest = fileConfig.lastResult();
-    Long readAt = fileConfig.lastLoadedAtMillis();
-%>
-<br>
-<div class="jive-contentBoxHeader">Configuration file</div>
-<div class="jive-contentBox">
-    <p>
-        Everything here can also be declared in a <tt>&lt;samessage&gt;</tt> block in
-        <tt><%= StringUtils.escapeHTMLTags(fileConfig.configFile().toString()) %></tt>, so a server
-        can arrive already configured. Read at start-up and on the button below; settings it does
-        not mention are left alone.
-    </p>
-    <table cellpadding="3" cellspacing="0" border="0" width="100%">
-        <tr>
-            <td width="20%" nowrap><b>Last read</b></td>
-            <td>
-                <%= readAt == null ? "Never" : StringUtils.escapeHTMLTags(JiveGlobals.formatDateTime(new Date(readAt))) %>
-                <% if (readAt != null && !ingest.blockPresent()) { %>
-                    <span class="jive-description">&nbsp;&mdash; no <tt>&lt;samessage&gt;</tt> block found</span>
-                <% } %>
-            </td>
-        </tr>
-        <% if (ingest.blockPresent()) { %>
-        <tr>
-            <td nowrap><b>Applied</b></td>
-            <td>
-                <%= ingest.settingsUpdated() %> setting(s),
-                <%= ingest.roomsAdded() %> room(s) added,
-                <%= ingest.roomsUpdated() %> room(s) updated<%= ingest.rulesUpdated() > 0
-                    ? ", creation rules replaced" : "" %>
-                <% if (ingest.changes() == 0) { %>
-                    <span class="jive-description">&nbsp;&mdash; the file already agreed with this server</span>
-                <% } %>
-            </td>
-        </tr>
-        <% } %>
-        <% if (!ingest.warnings().isEmpty()) { %>
-        <tr>
-            <td nowrap valign="top"><b>Not applied</b></td>
-            <td>
-                <ul style="margin:0; padding-left:1.2em">
-                    <% for (String warning : ingest.warnings()) { %>
-                    <li><span style="color:#a00"><%= StringUtils.escapeHTMLTags(warning) %></span></li>
-                    <% } %>
-                </ul>
-            </td>
-        </tr>
-        <% } %>
-    </table>
-    <br>
-    <form action="samessage-settings.jsp" method="post">
-        <input type="hidden" name="csrf" value="<%= csrf == null ? "" : csrf %>">
-        <input type="hidden" name="reload" value="true">
-        <input type="submit" value="Read the configuration file">
-    </form>
-</div>
-
-<%
     // Everyone on the air, then those remembered while off the air, most recently heard first.
     KnownContacts knownContacts = manager.getKnownContacts();
     List<KnownContact> offAir = new ArrayList<>();
@@ -333,7 +260,7 @@
     <table class="jive-table" cellpadding="3" cellspacing="0" border="0" width="100%">
         <thead>
         <tr><th nowrap>Callsign</th><th nowrap>Team</th><th nowrap>Role</th><th nowrap>UID</th>
-            <th nowrap>Status</th><th nowrap>Held</th><th>&nbsp;</th></tr>
+            <th nowrap>Address</th><th nowrap>Status</th><th nowrap>Held</th><th>&nbsp;</th></tr>
         </thead>
         <tbody>
         <% for (MeshContact contact : manager.getContacts().all()) { %>
@@ -342,6 +269,7 @@
             <td><%= contact.team == null ? "&mdash;" : StringUtils.escapeHTMLTags(contact.team) %></td>
             <td><%= contact.role == null ? "&mdash;" : StringUtils.escapeHTMLTags(contact.role) %></td>
             <td><span class="jive-description"><%= StringUtils.escapeHTMLTags(contact.uid) %></span></td>
+            <td nowrap><%= contact.source == null ? "&mdash;" : StringUtils.escapeHTMLTags(contact.source.getHostAddress()) %></td>
             <td>On the air <span class="jive-description"><%= String.format("%.5f, %.5f", contact.lat, contact.lon) %></span></td>
             <td><%= manager.heldFor(contact.uid) %></td>
             <td>&nbsp;</td>
@@ -353,6 +281,7 @@
             <td><%= contact.team() == null ? "&mdash;" : StringUtils.escapeHTMLTags(contact.team()) %></td>
             <td><%= contact.role() == null ? "&mdash;" : StringUtils.escapeHTMLTags(contact.role()) %></td>
             <td><span class="jive-description"><%= StringUtils.escapeHTMLTags(contact.uid) %></span></td>
+            <td>&mdash;</td>
             <td><span class="jive-description">Off the air, last heard
                 <%= StringUtils.escapeHTMLTags(JiveGlobals.formatDateTime(new Date(contact.lastSeen()))) %></span></td>
             <td><%= manager.heldFor(contact.uid) %></td>
@@ -381,6 +310,60 @@
 </div>
 <% } %>
 
+<% if (SAMessageProperties.RELAYED_IDENTITIES.getValue()) {
+    List<RelayedIdentities.Identity> learned = manager.relayedIdentities();
+%>
+<br>
+<div class="jive-contentBoxHeader">Operators learned from TAK Servers</div>
+<div class="jive-contentBox">
+    <p>
+        The beacons the TAK Servers below relay onto the mesh, kept 24 hours after each was last heard.
+        A user whose XMPP nickname is one of these callsigns sends to the mesh as that operator, and
+        while they are signed in the operator's beacons are re-sent with this bridge as reply address.
+    </p>
+    <% if (learned.isEmpty()) { %>
+    <p class="jive-description">No relayed beacon heard yet<%= manager.takServerStats().entries().isEmpty()
+        ? ": no TAK Server is listed under Mesh connection." : "." %></p>
+    <% } else { %>
+    <table class="jive-table" cellpadding="3" cellspacing="0" border="0" width="100%">
+        <thead>
+        <tr><th nowrap>Callsign</th><th nowrap>Team</th><th nowrap>Role</th><th nowrap>UID</th>
+            <th nowrap>Type</th><th nowrap>Position</th><th nowrap>From</th><th nowrap>Last heard</th>
+            <th nowrap>XMPP user</th><th nowrap>Mesh reaches them through</th><th nowrap>CoT</th></tr>
+        </thead>
+        <tbody>
+        <% for (RelayedIdentities.Identity id : learned) {
+            Element group = id.beacon().detailChild("__group");
+            Element relayedContact = id.beacon().detailChild("contact");
+            String endpoint = relayedContact == null ? null : relayedContact.attributeValue("endpoint");
+            JID user = manager.relayedUserFor(id.uid());
+        %>
+        <tr>
+            <td><b><%= StringUtils.escapeHTMLTags(id.callsign()) %></b></td>
+            <td><%= group == null || group.attributeValue("name") == null ? "&mdash;" : StringUtils.escapeHTMLTags(group.attributeValue("name")) %></td>
+            <td><%= group == null || group.attributeValue("role") == null ? "&mdash;" : StringUtils.escapeHTMLTags(group.attributeValue("role")) %></td>
+            <td><span class="jive-description"><%= StringUtils.escapeHTMLTags(id.uid()) %></span></td>
+            <td><span class="jive-description"><%= StringUtils.escapeHTMLTags(String.valueOf(id.beacon().type)) %></span></td>
+            <td nowrap><span class="jive-description"><%= String.format("%.5f, %.5f", id.beacon().lat, id.beacon().lon) %></span></td>
+            <td nowrap><%= id.source() == null ? "&mdash;" : StringUtils.escapeHTMLTags(id.source().getHostAddress()) %></td>
+            <td nowrap><span class="jive-description"><%= StringUtils.escapeHTMLTags(JiveGlobals.formatDateTime(new Date(id.lastHeard()))) %></span></td>
+            <td><%= user == null ? "<span class=\"jive-description\">none signed in with this nickname</span>" : StringUtils.escapeHTMLTags(user.toBareJID()) %></td>
+            <td><%= manager.relayedThroughBridge(id.uid()) ? "This bridge"
+                : "The TAK Server <span class=\"jive-description\">(" + StringUtils.escapeHTMLTags(String.valueOf(endpoint)) + ")</span>" %></td>
+            <td>
+                <details data-key="<%= StringUtils.escapeForXML(id.uid()) %>">
+                    <summary>Show</summary>
+                    <pre style="white-space:pre-wrap; word-break:break-all; max-width:40em; margin:0.3em 0 0"><%= StringUtils.escapeHTMLTags(CotXml.toXml(id.beacon())) %></pre>
+                </details>
+            </td>
+        </tr>
+        <% } %>
+        </tbody>
+    </table>
+    <% } %>
+</div>
+<% } %>
+
 <% if (manager.getBindings().size() > 0) { %>
 <br>
 <div class="jive-contentBoxHeader">Bridged rooms</div>
@@ -405,6 +388,7 @@
     </table>
 </div>
 <% } %>
+</div>
 
 <br>
 <form action="samessage-settings.jsp" method="post">
@@ -491,8 +475,9 @@
                     <br>
                     <span class="jive-description">
                         IP addresses or subnets, separated by commas, e.g. <code>203.0.113.5, 198.51.100.0/24</code>.
-                        Everything they send is dropped: contacts, chat, receipts. Use it for a TAK Server
-                        relaying its users onto the mesh. Contacts already heard from them are removed on save.
+                        Everything they send is dropped: contacts, chat, receipts. For a TAK Server relaying
+                        its users onto the mesh, use <em>TAK Servers</em> below instead. Contacts already heard
+                        from them are removed on save.
                         <% if (!ignored.entries().isEmpty()) { %>
                             <br>Ignoring <%= StringUtils.escapeHTMLTags(String.join(", ", ignored.entries())) %>:
                             <%= ignored.framesIgnored() %> message(s) dropped since the plugin started.
@@ -504,6 +489,56 @@
                             <%= StringUtils.escapeHTMLTags(String.join(", ", ignored.rejected())) %>
                         </span>
                     <% } %>
+                </td>
+            </tr>
+            <%
+                SAMessageManager.IgnoredSourceStats tak = manager.takServerStats();
+                List<RelayedIdentities.Identity> relayedIds = manager.relayedIdentities();
+            %>
+            <tr>
+                <td nowrap><label for="takServers">TAK Servers:</label></td>
+                <td>
+                    <input type="text" name="takServers" id="takServers" size="50"
+                           value="<%= StringUtils.escapeForXML(SAMessageProperties.TAK_SERVERS.getValue()) %>">
+                    <br>
+                    <span class="jive-description">
+                        TAK Servers relaying their users onto the mesh: IP addresses or subnets, as above.
+                        Nothing they send is bridged, so their users do not appear twice; their beacons
+                        are read only to name the operators below. An address listed here and under
+                        <em>Ignore CoT from</em> counts as a TAK Server.
+                        <% if (!tak.entries().isEmpty()) { %>
+                            <br>TAK Servers <%= StringUtils.escapeHTMLTags(String.join(", ", tak.entries())) %>:
+                            <%= tak.framesIgnored() %> message(s) received since the plugin started, none bridged.
+                        <% } %>
+                    </span>
+                    <% if (!tak.rejected().isEmpty()) { %>
+                        <br><span style="color:#a00">
+                            Not an IP address or subnet, so not applied:
+                            <%= StringUtils.escapeHTMLTags(String.join(", ", tak.rejected())) %>
+                        </span>
+                    <% } %>
+                </td>
+            </tr>
+            <tr>
+                <td width="1%" nowrap>
+                    <input type="checkbox" name="relayedIdentities" id="relayedIdentities"
+                           <%= SAMessageProperties.RELAYED_IDENTITIES.getValue() ? "checked" : "" %>>
+                </td>
+                <td>
+                    <label for="relayedIdentities">Send as the operator a TAK Server relays</label><br>
+                    <span class="jive-description">
+                        A user whose XMPP nickname is the callsign of an operator a TAK Server above relays
+                        sends to the mesh as that operator, so the mesh sees one HUGO, not two. While the user
+                        is signed in, the operator's relayed beacons are re-sent with this bridge as the
+                        reply address, so the mesh can write to them, first or in reply.
+                        <% if (SAMessageProperties.RELAYED_IDENTITIES.getValue() && tak.entries().isEmpty()) { %>
+                            <br><span style="color:#a00">No TAK Server is listed, so no operator can be matched.</span>
+                        <% } %>
+                        <% if (SAMessageProperties.RELAYED_IDENTITIES.getValue()) { %>
+                            <br><%= relayedIds.size() %> relayed operator(s) heard in the last 24 hours, listed under
+                            <i>Operators learned from TAK Servers</i> above.
+                        <% } %>
+                    </span>
                 </td>
             </tr>
         </table>
@@ -736,19 +771,6 @@
             <tr>
                 <td width="1%" nowrap>&nbsp;</td>
                 <td>
-                    <input type="checkbox" name="meshPresenceRooms" id="meshPresenceRooms"
-                           <%= SAMessageProperties.MESH_PRESENCE_ROOMS.getValue() ? "checked" : "" %>>
-                    <label for="meshPresenceRooms">Also announce users while they are in a bridged room</label><br>
-                    <span class="jive-description">
-                        Operators see who is in the room before anyone speaks, and can open a private
-                        chat with them. Only this server's users, only in rooms that relay onto the
-                        mesh, and withdrawn as soon as they leave.
-                    </span>
-                </td>
-            </tr>
-            <tr>
-                <td width="1%" nowrap>&nbsp;</td>
-                <td>
                     <label for="meshTeam">Team:</label>
                     <input type="text" name="meshTeam" id="meshTeam" size="16"
                            value="<%= StringUtils.escapeForXML(SAMessageProperties.MESH_TEAM.getValue()) %>">
@@ -805,18 +827,6 @@
             <tr>
                 <td width="1%" nowrap>&nbsp;</td>
                 <td>
-                    <input type="checkbox" name="retryRooms" id="retryRooms"
-                           <%= SAMessageProperties.RETRY_ROOM_MESSAGES.getValue() ? "checked" : "" %>>
-                    <label for="retryRooms">Room messages too, until anyone reads them</label><br>
-                    <span class="jive-description">
-                        Off by default: GeoChat clients are not known to send receipts for team or
-                        All Chat Rooms messages, so each would be retransmitted for the whole window.
-                    </span>
-                </td>
-            </tr>
-            <tr>
-                <td width="1%" nowrap>&nbsp;</td>
-                <td>
                     <label for="retryInterval">First retransmit after</label>
                     <input type="text" name="retryInterval" id="retryInterval" size="5"
                            value="<%= SAMessageProperties.RETRY_INTERVAL_SECONDS.getValue() %>"> seconds;
@@ -831,6 +841,42 @@
     <br>
     <input type="submit" value="Save settings">
 </form>
+
+<script>
+    // Refreshes the read-only sections every 5 seconds without touching the settings form, so an
+    // edit in progress is never lost. Each response mints a new CSRF token, which every form takes.
+    (function () {
+        var live = document.getElementById('samessage-live');
+        if (!live || !window.fetch || !window.DOMParser) return;
+        function refresh() {
+            if (document.hidden) return;
+            fetch('samessage-settings.jsp', {credentials: 'same-origin', cache: 'no-store'})
+                .then(function (response) { return response.ok ? response.text() : null; })
+                .then(function (html) {
+                    if (!html) return;
+                    var page = new DOMParser().parseFromString(html, 'text/html');
+                    var fresh = page.getElementById('samessage-live');
+                    if (!fresh) return; // signed out, or the bridge stopped: leave the page as it is
+                    var open = [];
+                    live.querySelectorAll('details[open][data-key]').forEach(function (d) {
+                        open.push(d.getAttribute('data-key'));
+                    });
+                    live.innerHTML = fresh.innerHTML;
+                    live.querySelectorAll('details[data-key]').forEach(function (d) {
+                        if (open.indexOf(d.getAttribute('data-key')) >= 0) d.open = true;
+                    });
+                    var token = page.querySelector('input[name="csrf"]');
+                    if (token) {
+                        document.querySelectorAll('input[name="csrf"]').forEach(function (input) {
+                            input.value = token.value;
+                        });
+                    }
+                })
+                .catch(function () { /* the next tick tries again */ });
+        }
+        setInterval(refresh, 5000);
+    })();
+</script>
 
 <% } %>
 

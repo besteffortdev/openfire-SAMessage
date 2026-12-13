@@ -11,23 +11,37 @@ import com.igniterealtime.openfire.plugin.samessage.cot.TakFrame;
 import com.igniterealtime.openfire.plugin.samessage.cot.TakMessage;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContactRegistry;
+import com.igniterealtime.openfire.plugin.samessage.mesh.RelayedIdentities;
 import com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport;
 import com.igniterealtime.openfire.plugin.samessage.net.ProtocolNegotiator;
 import org.jivesoftware.openfire.XMPPServer;
+import org.jivesoftware.openfire.pep.PEPService;
+import org.jivesoftware.openfire.pubsub.LeafNode;
+import org.jivesoftware.openfire.pubsub.Node;
+import org.jivesoftware.openfire.pubsub.PublishedItem;
 import org.jivesoftware.openfire.user.User;
 import org.jivesoftware.openfire.user.UserManager;
+import org.jivesoftware.openfire.vcard.VCardManager;
+import org.dom4j.Element;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.xmpp.packet.JID;
 
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * XMPP → mesh: turns room messages and one-to-one messages into GeoChat on the radio. Each XMPP
  * user appears to ATAK under a stable synthetic UID derived from their bare JID, and is resolved
- * back from that UID when an operator replies.
+ * back from that UID when an operator replies; or, when their nickname matches an operator a TAK
+ * Server relays onto the mesh, under that operator's own UID and callsign.
  */
 public class GeoChatEgress {
 
@@ -55,6 +69,28 @@ public class GeoChatEgress {
     /** Where transmitted messages wait for their receipts; null until delivery assurance is wired up. */
     private volatile MeshRetryQueue retries;
 
+    /** Identities relayed onto the mesh by a TAK Server; null while sending as them is switched off. */
+    private volatile RelayedIdentities relayed;
+
+    /** A user's nickname, matched against relayed callsigns; replaced in tests. */
+    private volatile Function<JID, String> nicknames = GeoChatEgress::nicknameOf;
+
+    /** Bare JID → the relayed UID last used for them, so a change of identity is logged once. */
+    private final Map<JID, String> sendingAs = new ConcurrentHashMap<>();
+
+    /** Relayed UID → the user who last sent as that operator, so a reply to it reaches them. */
+    private final Map<String, JID> relayedUsers = new ConcurrentHashMap<>();
+
+    /** How long a snapshot of online users' nicknames is trusted before it is read again. */
+    static final long ONLINE_NICKNAMES_MILLIS = 30_000;
+
+    /** Who is signed in here now; supplied by the manager, which can see sessions. */
+    private volatile Supplier<Collection<JID>> onlineUsers = List::of;
+
+    /** Lower-cased nickname → the online user who has it, as of {@link #onlineNicknamesAt}. */
+    private volatile Map<String, JID> onlineNicknames = Map.of();
+    private volatile long onlineNicknamesAt = Long.MIN_VALUE;
+
     private volatile String uidPrefix = "OPENFIRE";
     private volatile String flowTag = "Openfire-SAMessage";
     private volatile String remarksSourcePrefix = "BAO.F.ATAK";
@@ -76,6 +112,31 @@ public class GeoChatEgress {
 
     public void setRetryQueue(MeshRetryQueue retries) {
         this.retries = retries;
+    }
+
+    /** Sends users whose nickname matches a relayed callsign under that identity; null switches it off. */
+    public void setRelayedIdentities(RelayedIdentities relayed) {
+        this.relayed = relayed;
+        if (relayed == null) {
+            sendingAs.clear();
+            relayedUsers.clear();
+        }
+    }
+
+    /** Whether users may send as relayed operators at the moment. */
+    boolean relayedEnabled() {
+        return relayed != null;
+    }
+
+    /** Who is signed in now, so an operator can write to a user before that user has written. */
+    public void setOnlineUsers(Supplier<Collection<JID>> onlineUsers) {
+        this.onlineUsers = onlineUsers == null ? List::of : onlineUsers;
+        onlineNicknamesAt = Long.MIN_VALUE;
+    }
+
+    void setNicknameSource(Function<JID, String> nicknames) {
+        this.nicknames = nicknames;
+        onlineNicknamesAt = Long.MIN_VALUE;
     }
 
     public void configure(String uidPrefix, String flowTag, String remarksSourcePrefix, int globalRatePerMinute) {
@@ -104,9 +165,10 @@ public class GeoChatEgress {
             return false;
         }
 
+        Sender sender = senderFor(senderJid, nickname);
         GeoChatMessage message = new GeoChatMessage();
-        message.senderUid = uidFor(senderJid, nickname);
-        message.senderCallsign = nickname;
+        message.senderUid = sender.uid();
+        message.senderCallsign = sender.callsign();
         message.chatroom = binding.chatroom;
         message.chatroomId = binding.chatroom;
         message.source = remarksSourcePrefix + "." + message.senderUid;
@@ -147,8 +209,8 @@ public class GeoChatEgress {
             return null;
         }
 
-        String callsign = callsignFor(senderJid);
-        GeoChatMessage message = directMessage(uidFor(senderJid, callsign), callsign,
+        Sender sender = senderFor(senderJid, callsignFor(senderJid));
+        GeoChatMessage message = directMessage(sender.uid(), sender.callsign(),
             recipientUid, recipientCallsign, body, remarksSourcePrefix);
         return transmit(message) ? message : null;
     }
@@ -254,6 +316,15 @@ public class GeoChatEgress {
         return byUid.get(syntheticUid);
     }
 
+    /**
+     * The XMPP user who sends as this relayed operator, whose replies the bridge's copy of the
+     * operator's beacon brings here; null if none, or while sending as relayed operators is off.
+     */
+    public JID relayedUserFor(String uid) {
+        if (uid == null || relayed == null) return null;
+        return relayedUsers.get(uid);
+    }
+
     private boolean permitted(RoomBinding binding) {
         if (!globalLimiter.tryAcquire()) return false;
         if (binding.egressMaxPerMinute <= 0) return true;
@@ -265,6 +336,131 @@ public class GeoChatEgress {
             return existing;
         });
         return roomLimiter.tryAcquire();
+    }
+
+    /**
+     * The online user whose nickname is this relayed operator's callsign, recorded so the operator's
+     * messages reach them even before they have written; null if no such user is online, or while
+     * sending as relayed operators is off.
+     */
+    public JID onlineUserFor(String uid) {
+        RelayedIdentities table = relayed;
+        RelayedIdentities.Identity identity = table == null || uid == null ? null : table.byUid(uid);
+        if (identity == null) return null;
+        JID user = onlineNicknames().get(identity.callsign().toLowerCase(Locale.ROOT));
+        if (user == null) return null;
+        // The rule for sending applies: of two devices with one callsign, the one heard last is theirs.
+        RelayedIdentities.Identity current = table.find(identity.callsign());
+        if (current == null || !uid.equals(current.uid())) return null;
+        if (!user.equals(relayedUsers.put(uid, user))) {
+            Log.info("{} is online with the nickname of the relayed operator {}: the operator's messages reach them",
+                user, identity);
+        }
+        return user;
+    }
+
+    /** Online users by lower-cased nickname, read again once the last snapshot is too old. */
+    private Map<String, JID> onlineNicknames() {
+        long now = System.currentTimeMillis();
+        if (onlineNicknamesAt != Long.MIN_VALUE && now - onlineNicknamesAt < ONLINE_NICKNAMES_MILLIS) {
+            return onlineNicknames;
+        }
+        Map<String, JID> byNickname = new HashMap<>();
+        for (JID user : onlineUsers.get()) {
+            if (user == null || user.getNode() == null) continue;
+            JID bare = user.asBareJID();
+            String nickname = nicknames.apply(bare);
+            if (nickname != null && !nickname.isBlank()) {
+                byNickname.putIfAbsent(nickname.strip().toLowerCase(Locale.ROOT), bare);
+            }
+        }
+        onlineNicknames = byNickname;
+        onlineNicknamesAt = now;
+        return byNickname;
+    }
+
+    /** The identity a message goes out under; relayed when it is a TAK Server's operator's own. */
+    record Sender(String uid, String callsign, boolean relayed) {
+    }
+
+    /**
+     * Who a user's message comes from on the mesh. Their own operator identity when a TAK Server
+     * relays an operator whose callsign is the user's nickname; otherwise their synthetic UID, under
+     * the callsign given.
+     */
+    Sender senderFor(JID senderJid, String callsign) {
+        RelayedIdentities.Identity identity = relayedIdentityOf(senderJid);
+        if (identity != null) return new Sender(identity.uid(), identity.callsign(), true);
+        return new Sender(uidFor(senderJid, callsign), callsign, false);
+    }
+
+    /** Whether this user's messages go out under a relayed operator's identity right now. */
+    public boolean sendsAsRelayed(JID user) {
+        return relayedIdentityOf(user) != null;
+    }
+
+    /** The relayed operator this user sends as right now, or null. */
+    RelayedIdentities.Identity relayedIdentityOf(JID user) {
+        RelayedIdentities table = relayed;
+        if (table == null || user == null) return null;
+        JID bare = user.asBareJID();
+        RelayedIdentities.Identity identity = table.find(nicknames.apply(bare));
+        String uid = identity == null ? null : identity.uid();
+        if (uid != null) relayedUsers.put(uid, bare);
+        String previous = uid == null ? sendingAs.remove(bare) : sendingAs.put(bare, uid);
+        if (uid != null && !uid.equals(previous)) {
+            Log.info("{} sends to the mesh as the relayed operator {}", bare, identity);
+        } else if (uid == null && previous != null) {
+            Log.info("{} sends to the mesh under their own identity again: no relayed operator matches", bare);
+        }
+        return identity;
+    }
+
+    /** The PEP node a client publishes its user's chosen nickname to (XEP-0172). */
+    private static final String NICK_NODE = "http://jabber.org/protocol/nick";
+
+    /**
+     * A local user's nickname: the one their client published (XEP-0172), which Conversations and
+     * TAKconvo set, else their vCard NICKNAME; null if neither.
+     */
+    static String nicknameOf(JID user) {
+        if (user == null || user.getNode() == null) return null;
+        try {
+            if (!XMPPServer.getInstance().isLocal(user)) return null;
+        } catch (RuntimeException e) {
+            return null;
+        }
+        String published = publishedNickname(user);
+        return published != null ? published : vcardNickname(user);
+    }
+
+    /** The nickname in the user's own PEP {@value #NICK_NODE} node, or null. */
+    static String publishedNickname(JID user) {
+        try {
+            PEPService pep = XMPPServer.getInstance().getIQPEPHandler().getServiceManager()
+                .getPEPService(user.asBareJID(), false);
+            Node node = pep == null ? null : pep.getNode(NICK_NODE);
+            if (!(node instanceof LeafNode leaf)) return null;
+            PublishedItem item = leaf.getLastPublishedItem();
+            Element nick = item == null ? null : item.getPayload();
+            String text = nick == null ? null : nick.getTextTrim();
+            return text == null || text.isEmpty() ? null : text;
+        } catch (RuntimeException e) {
+            Log.debug("could not read the published nickname of {}", user, e);
+            return null;
+        }
+    }
+
+    /** A local user's vCard NICKNAME; null if none. */
+    static String vcardNickname(JID user) {
+        try {
+            String nickname = VCardManager.getInstance().getVCardProperty(JID.unescapeNode(user.getNode()), "NICKNAME");
+            return nickname == null || nickname.isBlank() ? null : nickname.strip();
+        } catch (RuntimeException e) {
+            // The vCard provider may be LDAP; a lookup failure only means the synthetic identity is used.
+            Log.debug("could not read the vCard nickname of {}", user, e);
+            return null;
+        }
     }
 
     /**

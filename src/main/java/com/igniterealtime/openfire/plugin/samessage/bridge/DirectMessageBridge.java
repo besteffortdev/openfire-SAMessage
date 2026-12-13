@@ -382,8 +382,9 @@ public class DirectMessageBridge implements MeshDirectory {
 
         XmppReadTracker tracker = reads;
         if (tracker != null && tracker.isEnabled()) {
-            String callsign = GeoChatEgress.callsignFor(recipient);
-            if (!tracker.deliver(message, chat, egress.uidFor(recipient, callsign), callsign)) {
+            // Receipts come from whoever the operator wrote to: a relayed operator, or the user's own contact.
+            GeoChatEgress.Sender us = egress.senderFor(recipient, GeoChatEgress.callsignFor(recipient));
+            if (!tracker.deliver(message, chat, us.uid(), us.callsign())) {
                 return false;       // a retransmit of a message the user already has
             }
         } else {
@@ -407,7 +408,10 @@ public class DirectMessageBridge implements MeshDirectory {
             JID user = egress.userFor(uid);
             if (user != null) return user;
         }
-        return egress.userFor(message.chatroomId);
+        JID user = egress.userFor(message.chatroomId);
+        if (user != null) return user;
+        // Only as a private conversation's id: team chat lists every member, relayed operators included.
+        return egress.relayedUserFor(message.chatroomId);
     }
 
     /**

@@ -46,6 +46,21 @@ public final class SAMessageProperties {
     public static final SystemProperty<String> IGNORED_SOURCES =
         stringProp("plugin.samessage.ignoredSources", "");
 
+    /**
+     * TAK Servers relaying their users onto the mesh: IP addresses or subnets. Nothing they send is
+     * bridged; their beacons only name the operators users may send as ({@link #RELAYED_IDENTITIES}).
+     */
+    public static final SystemProperty<String> TAK_SERVERS =
+        stringProp("plugin.samessage.takServers", "");
+
+    /**
+     * Whether a user whose nickname (XEP-0172, else vCard) is the callsign of an operator one of the
+     * {@link #TAK_SERVERS} relays sends to the mesh as that operator, under their own UID, and is not
+     * announced.
+     */
+    public static final SystemProperty<Boolean> RELAYED_IDENTITIES =
+        boolProp("plugin.samessage.relayedIdentities", false);
+
     /** Router hops a transmitted datagram may cross; 1 confines traffic to the local segment. */
     public static final SystemProperty<Integer> TTL =
         intProp("plugin.samessage.multicast.ttl", 8, 1, 255);

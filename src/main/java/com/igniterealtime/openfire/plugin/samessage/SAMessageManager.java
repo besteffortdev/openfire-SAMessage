@@ -19,14 +19,19 @@ import com.igniterealtime.openfire.plugin.samessage.mesh.KnownContact;
 import com.igniterealtime.openfire.plugin.samessage.mesh.KnownContacts;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContactRegistry;
+import com.igniterealtime.openfire.plugin.samessage.mesh.RelayedIdentities;
 import com.igniterealtime.openfire.plugin.samessage.net.CotListener;
 import com.igniterealtime.openfire.plugin.samessage.net.MulticastTransport;
 import com.igniterealtime.openfire.plugin.samessage.net.ProtocolNegotiator;
 import com.igniterealtime.openfire.plugin.samessage.net.SourceFilter;
+import com.igniterealtime.openfire.plugin.samessage.net.SourcePolicy;
 import com.igniterealtime.openfire.plugin.samessage.net.UnicastCotServer;
 import org.jivesoftware.database.DbConnectionManager;
+import org.jivesoftware.openfire.SessionManager;
 import org.jivesoftware.openfire.XMPPServer;
 import org.jivesoftware.openfire.muc.MUCEventDispatcher;
+import org.jivesoftware.openfire.session.ClientSession;
+import org.jivesoftware.util.SystemProperty;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.xmpp.packet.JID;
@@ -85,6 +90,7 @@ public class SAMessageManager implements CotListener {
     private final RoomBindingStore bindings = new RoomBindingStore();
     private final MeshContactRegistry contacts = new MeshContactRegistry();
     private final KnownContacts known = new KnownContacts(System::currentTimeMillis);
+    private final RelayedIdentities relayed = new RelayedIdentities();
     private final MucInjector injector = new MucInjector();
     private final MeshRosterGroup rosterGroup = new MeshRosterGroup();
     private final SAMessageFileConfig fileConfig = new SAMessageFileConfig();
@@ -113,6 +119,11 @@ public class SAMessageManager implements CotListener {
     private volatile SourceFilter ignoredSources = SourceFilter.NONE;
     private final AtomicLong ignoredFrames = new AtomicLong();
 
+    /** TAK Servers relaying their users onto the mesh: not bridged, their beacons only name operators. */
+    private volatile SourceFilter takServers = SourceFilter.NONE;
+    private volatile SourcePolicy sources = SourcePolicy.NONE;
+    private final AtomicLong takServerFrames = new AtomicLong();
+
     private volatile boolean transportRunning;
     private volatile String lastStartError;
 
@@ -131,7 +142,7 @@ public class SAMessageManager implements CotListener {
             SAMessageProperties.CONTACT_RETENTION_DAYS.getValue());
         contactStore = new DbContactStore(DbConnectionManager::getConnection);
         known.load(contactStore);
-        configureIgnoredSources();
+        configureSources();
         contacts.setGraceSeconds(SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue());
 
         negotiator = new ProtocolNegotiator(ourContactUid());
@@ -155,7 +166,9 @@ public class SAMessageManager implements CotListener {
         held.configure(SAMessageProperties.HOLD_MESSAGES_HOURS.getValue());
         held.load(contactStore);
         egress.setRetryQueue(retryQueue);
+        egress.setOnlineUsers(this::onlineLocalUsers);
         ingress.setRetryQueue(retryQueue);
+        configureRelayedIdentities();
 
         // ATAK answers a one-to-one message over TCP, to the endpoint our contact beacon advertises.
         unicast = new UnicastCotServer(this);
@@ -278,8 +291,9 @@ public class SAMessageManager implements CotListener {
             return;
         }
 
-        // The port serves only announced contacts, so it is opened only when they are announced.
-        if (SAMessageProperties.MESH_PRESENCE.getValue()) startUnicastListener();
+        // The port serves only contacts whose beacon names it: announced users, and relayed operators
+        // users send as, whose copied beacons do. It is opened only when either can happen.
+        if (SAMessageProperties.MESH_PRESENCE.getValue() || relayedRepliesWanted()) startUnicastListener();
         schedulePeriodicTasks();
     }
 
@@ -337,27 +351,34 @@ public class SAMessageManager implements CotListener {
     }
 
     /**
-     * Applies the ignored-sender list, and removes contacts already heard from a sender on it, so they
-     * leave rosters and rooms now rather than when their beacons go stale.
+     * Applies the ignored senders and the TAK Servers, and removes contacts already heard from either,
+     * so they leave rosters and rooms now rather than when their beacons go stale.
      */
-    private void configureIgnoredSources() {
-        SourceFilter filter = SourceFilter.parse(SAMessageProperties.IGNORED_SOURCES.getValue());
+    private void configureSources() {
+        ignoredSources = parseSources(SAMessageProperties.IGNORED_SOURCES);
+        takServers = parseSources(SAMessageProperties.TAK_SERVERS);
+        SourcePolicy policy = new SourcePolicy(takServers, ignoredSources);
+        sources = policy;
+
+        // Forgotten as well, or they would stay in contact lists as operators off the air.
+        List<String> excludedUids = new ArrayList<>();
+        for (MeshContact c : contacts.all()) {
+            if (c.source != null && policy.excludes(c.source)) excludedUids.add(c.uid);
+        }
+        if (excludedUids.isEmpty()) return;
+        int removed = contacts.removeFrom(policy::excludes);
+        for (String uid : excludedUids) known.forget(uid, this::isOnAir);
+        Log.info("removed {} mesh contact(s) heard from TAK Servers {} or ignored senders {}",
+            removed, takServers.entries(), ignoredSources.entries());
+    }
+
+    private static SourceFilter parseSources(SystemProperty<String> property) {
+        SourceFilter filter = SourceFilter.parse(property.getValue());
         if (!filter.rejected().isEmpty()) {
             Log.warn("ignoring entries in {} that are not an IP address or subnet: {}",
-                SAMessageProperties.IGNORED_SOURCES.getKey(), LogSafe.text(String.join(", ", filter.rejected())));
+                property.getKey(), LogSafe.text(String.join(", ", filter.rejected())));
         }
-        ignoredSources = filter;
-        if (filter.isEmpty()) return;
-        // Forgotten as well, or they would stay in contact lists as operators off the air.
-        List<String> ignoredUids = new ArrayList<>();
-        for (MeshContact c : contacts.all()) {
-            if (c.source != null && filter.matches(c.source)) ignoredUids.add(c.uid);
-        }
-        int removed = contacts.removeFrom(filter::matches);
-        for (String uid : ignoredUids) known.forget(uid, this::isOnAir);
-        if (removed > 0) {
-            Log.info("removed {} mesh contact(s) heard from now-ignored senders {}", removed, filter.entries());
-        }
+        return filter;
     }
 
     /** Applies the announced-contact settings. */
@@ -481,7 +502,8 @@ public class SAMessageManager implements CotListener {
         configureKnownContacts();
         loopGuard.configure(SAMessageProperties.UID_PREFIX.getValue(),
             SAMessageProperties.FLOW_TAG.getValue());
-        configureIgnoredSources();
+        configureSources();
+        configureRelayedIdentities();
         negotiator.setProtocolVersion(SAMessageProperties.PROTOCOL_VERSION.getValue());
         negotiator.setAnnounceIntervalSeconds(SAMessageProperties.TAK_CONTROL_INTERVAL_SECONDS.getValue());
         egress.configure(SAMessageProperties.UID_PREFIX.getValue(),
@@ -520,10 +542,18 @@ public class SAMessageManager implements CotListener {
 
     @Override
     public void onCot(MulticastTransport.Channel channel, TakFrame.Decoded frame, InetAddress source) {
-        // First, so an ignored sender cannot sway the protocol version either.
-        if (ignoredSources.matches(source)) {
-            ignoredFrames.incrementAndGet();
-            return;
+        // First, so a sender that is not bridged cannot sway the protocol version either.
+        switch (sources.verdict(source)) {
+            case TAK_SERVER -> {
+                takServerFrames.incrementAndGet();
+                learnRelayedIdentity(channel, frame, source);
+                return;
+            }
+            case IGNORE -> {
+                ignoredFrames.incrementAndGet();
+                return;
+            }
+            case BRIDGE -> { }
         }
         negotiator.observe(frame);
 
@@ -538,6 +568,53 @@ public class SAMessageManager implements CotListener {
         if (event.isChat() || event.isChatReceipt()) {
             ingress.handle(event);
         }
+    }
+
+    /**
+     * Learns the operator identity in a beacon from a TAK Server, which relays its users onto the mesh, and re-sends it with this bridge as reply address while a user converses as
+     * that operator. The operator still does not become a contact.
+     */
+    private void learnRelayedIdentity(MulticastTransport.Channel channel, TakFrame.Decoded frame, InetAddress source) {
+        if (channel != MulticastTransport.Channel.SA || !SAMessageProperties.RELAYED_IDENTITIES.getValue()) return;
+        CotEvent event = frame.event();
+        // A TAK Server subscribed to the mesh may relay our own users' beacons back to us.
+        if (event == null || loopGuard.isOwnTraffic(event)) return;
+        if (relayed.observe(event, source) && contactBeacon != null) contactBeacon.onRelayedBeacon(event);
+    }
+
+    /**
+     * Lets users send as the operators a TAK Server relays, while that is switched on and a TAK Server
+     * is listed; identities relayed by an address no longer listed are forgotten.
+     */
+    private void configureRelayedIdentities() {
+        SourceFilter filter = takServers;
+        boolean on = SAMessageProperties.RELAYED_IDENTITIES.getValue() && !filter.isEmpty();
+        if (on) {
+            relayed.retainFrom(filter::matches);
+        } else {
+            relayed.clear();
+        }
+        egress.setRelayedIdentities(on ? relayed : null);
+    }
+
+    /** Whether users may send as relayed operators, whose replies then come to the reply listener. */
+    private boolean relayedRepliesWanted() {
+        return SAMessageProperties.RELAYED_IDENTITIES.getValue() && !takServers.isEmpty();
+    }
+
+    /** The operator identities learned from TAK Servers, most recently heard first; empty while off. */
+    public List<RelayedIdentities.Identity> relayedIdentities() {
+        return relayed.all();
+    }
+
+    /** The XMPP user a relayed operator's messages reach now; null if none. */
+    public JID relayedUserFor(String uid) {
+        return egress == null ? null : egress.relayedUserFor(uid);
+    }
+
+    /** Whether the mesh reaches this relayed operator through the bridge right now. */
+    public boolean relayedThroughBridge(String uid) {
+        return contactBeacon != null && contactBeacon.isCopying(uid);
     }
 
     /** Broadcasts our protocol-version announcement on both groups, as the spec requires. */
@@ -570,6 +647,12 @@ public class SAMessageManager implements CotListener {
     public record IgnoredSourceStats(List<String> entries, List<String> rejected, long framesIgnored) {
     }
 
+    /** The TAK Servers in effect, entries the setting could not parse, and how many frames they sent. */
+    public IgnoredSourceStats takServerStats() {
+        SourceFilter filter = takServers;
+        return new IgnoredSourceStats(filter.entries(), filter.rejected(), takServerFrames.get());
+    }
+
     /** Announced-contact counters for the admin console. */
     public MeshContactBeacon.Stats contactBeaconStats() {
         return contactBeacon == null
@@ -583,6 +666,16 @@ public class SAMessageManager implements CotListener {
     }
 
     /** This server's users in every room that relays onto the mesh: the room-presence beacon's source. */
+    /** Bare JIDs of the users signed in to this server now. */
+    private Set<JID> onlineLocalUsers() {
+        Set<JID> users = new HashSet<>();
+        for (ClientSession session : SessionManager.getInstance().getSessions()) {
+            JID address = session.getAddress();
+            if (address != null && address.getNode() != null) users.add(address.asBareJID());
+        }
+        return users;
+    }
+
     private Set<JID> usersInBridgedRooms() {
         Set<JID> users = new HashSet<>();
         for (RoomBinding binding : bindings.all()) {

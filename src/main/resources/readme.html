@@ -203,8 +203,8 @@
 </p>
 
 <p>
-    <strong>Announcing users in bridged rooms.</strong> With <em>Also announce users while they are
-    in a bridged room</em> ticked as well, a user of this server who joins a room that relays onto
+    <strong>Announcing users in bridged rooms.</strong> With the system property
+    <code>plugin.samessage.meshPresenceRooms</code> set as well (it is not on the settings page), a user of this server who joins a room that relays onto
     the mesh is beaconed at once, so operators see who is in the room before anyone speaks and can
     open a private chat with them. They are withdrawn as soon as they leave the last such room,
     unless a private conversation still holds them. The beacon goes out in the same format as
@@ -262,15 +262,26 @@
     not. Only this server's users who can see the contact list may search.
 </p>
 
-<h2>Ignoring a TAK Server</h2>
+<h2>TAK Servers and ignored senders</h2>
 
 <p>
     A TAK Server relaying its users onto the mesh sends everything from its own address. Put that
-    address in <em>Ignore CoT from</em> on the <em>ATAK Bridge</em> settings page to drop all of it:
+    address in <em>TAK Servers</em> on the <em>ATAK Bridge</em> settings page: nothing it sends is
+    bridged, so its users never appear twice, and its beacons are read only to name the operators
+    below. Any other sender to keep out goes in <em>Ignore CoT from</em>, which drops everything:
     beacons, chat, receipts and protocol announcements. Entries are IP addresses or subnets
     (<code>192.0.2.15, 192.0.2.0/24, fd00::/8</code>), never host names. On save, contacts already
-    heard from those addresses are removed and forgotten at once. It filters by sender address, so a genuine
-    operator transmitting from the same address is ignored too.
+    heard from those addresses are removed and forgotten at once. Both filter by sender address, so
+    a genuine operator transmitting from the same address is dropped too.
+</p>
+
+<p>
+    With <em>Send as the operator a TAK Server relays</em> switched on, a user whose nickname (as
+    their client publishes it, else their vCard's) is the callsign of an operator a TAK Server
+    relays sends to the mesh as that operator, so the mesh sees one HUGO rather than two, and is not
+    announced as a contact of their own. While the user is signed in or conversing, the operator's
+    relayed beacons are re-sent with the bridge as their reply address, so messages from the mesh,
+    first or in reply, reach the user over XMPP.
 </p>
 
 <h2>Configuring from a file</h2>
@@ -278,15 +289,14 @@
 <p>
     Everything the admin console offers can also be declared in a <code>&lt;samessage&gt;</code>
     block in Openfire's own <code>conf/openfire.xml</code>, so a server can be deployed already
-    configured. The block is read when the plugin starts, and again whenever <em>Read the
-    configuration file</em> is pressed on the <em>ATAK Bridge</em> settings page.
+    configured. The block is read when the plugin starts.
 </p>
 
 <pre>
 &lt;jive&gt;
   &lt;samessage enabled="true"&gt;
     &lt;mesh interface="eth1" ttl="8" loopback="false" subdomain="mesh"
-          ignoredSources="192.0.2.15"&gt;
+          takServers="192.0.2.15"&gt;
       &lt;sa group="239.2.3.1" port="6969"/&gt;
       &lt;geochat group="224.10.10.1" port="17012"/&gt;
       &lt;unicast port="4242"/&gt;

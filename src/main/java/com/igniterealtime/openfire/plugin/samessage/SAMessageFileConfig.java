@@ -159,7 +159,10 @@ public class SAMessageFileConfig {
         return result;
     }
 
-    /** {@code <mesh>}: interface, TTL, loopback, subdomain and ignored senders, and the three sockets' groups and ports. */
+    /**
+     * {@code <mesh>}: interface, TTL, loopback, subdomain, ignored senders, TAK Servers and sending as
+     * the operators they relay, and the three sockets' groups and ports.
+     */
     private int applyMesh(Element mesh, List<String> warnings) {
         if (mesh == null) return 0;
 
@@ -170,7 +173,10 @@ public class SAMessageFileConfig {
             + applyString(mesh, "subdomain", SAMessageProperties.MESH_SUBDOMAIN, LABEL,
                 "a single name such as 'mesh'", warnings)
             + applyString(mesh, "ignoredSources", SAMessageProperties.IGNORED_SOURCES, SOURCES,
-                "IP addresses or subnets such as '203.0.113.5, 198.51.100.0/24'", warnings);
+                "IP addresses or subnets such as '203.0.113.5, 198.51.100.0/24'", warnings)
+            + applyString(mesh, "takServers", SAMessageProperties.TAK_SERVERS, SOURCES,
+                "IP addresses or subnets such as '203.0.113.5, 198.51.100.0/24'", warnings)
+            + applyBool(mesh, "relayedIdentities", SAMessageProperties.RELAYED_IDENTITIES, warnings);
 
         Element sa = mesh.element("sa");
         if (sa != null) {

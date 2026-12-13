@@ -17,7 +17,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 - [Mesh operators in contact lists](#mesh-operators-in-contact-lists)
 - [One-to-one chat with operators](#one-to-one-chat-with-operators)
 - [Operators off the air](#operators-off-the-air) · [Searching the operators](#searching-the-operators)
-- [Ignoring a TAK Server](#ignoring-a-tak-server)
+- [TAK Servers and ignored senders](#tak-servers-and-ignored-senders) · [Sending as a relayed operator](#sending-as-a-relayed-operator)
 - [Declarative config (openfire.xml)](#declarative-config-openfirexml)
 - [Configuration properties](#configuration-properties)
 - [Security](#security)
@@ -101,7 +101,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 
 ```bash
 mvn package             # → target/samessage.jar (the Openfire plugin archive, ~180 KB)
-mvn test                # 292 tests, no server required
+mvn test                # 321 tests, no server required
 mvn -o clean package    # must also pass: offline builds are a supported path
 ```
 
@@ -158,7 +158,7 @@ the same material written for an administrator rather than a maintainer.
 
 | Page | Where | What it does |
 |---|---|---|
-| **ATAK Bridge** | Group Chat → *Settings* | Master switch, interface, multicast groups and ports, wire-format and rate settings, contact-list and one-to-one switches. Live status: bridge state, per-channel received/undecodable/sent/errors, ingress and egress drop reasons with the reason for each, negotiated TAK version and peer count, contacts on the mesh, and the `openfire.xml` block's last read with anything it could not apply. |
+| **ATAK Bridge** | Group Chat → *Settings* | Master switch, interface, multicast groups and ports, wire-format and rate settings, contact-list and one-to-one switches. Live status: bridge state, per-channel received/undecodable/sent/errors, ingress and egress drop reasons with the reason for each, negotiated TAK version and peer count, contacts on the mesh with each one's address, and the operators learned from TAK Servers with their CoT. The status sections refresh every 5 seconds without touching the settings form. |
 | **ATAK Bridge Defaults** | Group Chat → *Settings* | Glob rules mapping room names to ATAK conversations, applied at room creation. First match wins. |
 | **ATAK Bridge** *(per room)* | Group Chat → Room Summary → a room | Bind this room: enable, ATAK conversation, message flow (both ways / in only / out only), whether mesh contacts appear in the occupant list, and a per-room outbound limit. Also unbinds. |
 
@@ -311,7 +311,8 @@ itself off until switched on.
 
 - **Room messages are not retransmitted by default** (`retryRoomMessages`). GeoChat clients are not
   known to send receipts for team or All Chat Rooms messages, so a room message would be resent for
-  the whole window. Switch it on only once a live test shows room receipts arriving.
+  the whole window. Switch it on only once a live test shows room receipts arriving; it is not on the
+  settings page, only a system property or the `openfire.xml` block.
 - **The receipt format is WinTAK's own**, copied from a capture of WinTAK 5.5 acknowledging one of
   our messages: a `__chat` element written from the acknowledger's side (`chatroom` and `id` name
   the original sender, `senderCallsign` and `chatgrp@uid0` the acknowledger), a `link` to the
@@ -329,8 +330,8 @@ itself off until switched on.
 
 ### Announcing users in bridged rooms
 
-A third switch, *Also announce users while they are in a bridged room*
-(`plugin.samessage.meshPresenceRooms`), widens the announcement from conversations to room
+A third switch, `plugin.samessage.meshPresenceRooms` (a system property or the `openfire.xml`
+block; it is not on the settings page), widens the announcement from conversations to room
 membership. With it on, a user who joins a room that relays onto the mesh is beaconed at once, so
 operators see who is in the room before anyone speaks and can open a private chat with them
 straight away. The user is withdrawn, with an already-stale beacon, as soon as they leave the last
@@ -398,25 +399,72 @@ server lists (usually `search.<domain>`) will not find it until they search ever
 
 ---
 
-## Ignoring a TAK Server
+## TAK Servers and ignored senders
 
 A TAK Server with a static subscription onto the mesh relays all its users' beacons and chat, and
-every one of them arrives from the server's own address. To keep them out of rosters and rooms, put
-that address in **Ignore CoT from** on the settings page (`plugin.samessage.ignoredSources`).
+every one of them arrives from the server's own address. Put that address in **TAK Servers** on the
+settings page (`plugin.samessage.takServers`). Nothing a TAK Server sends is bridged, so its users
+stay out of rosters and rooms and never appear twice. Its beacons are read for one purpose only:
+learning the operators users may [send as](#sending-as-a-relayed-operator).
+
+Any other sender to keep out goes in **Ignore CoT from** (`plugin.samessage.ignoredSources`); its
+traffic is dropped entirely.
 
 - Entries are IP addresses or subnets, IPv4 or IPv6: `192.0.2.15`, `192.0.2.0/24`, `fd00::/8`.
   Host names are refused, so the check never waits on DNS. An entry that does not parse is shown in
   red on the settings page and skipped; the others still apply.
-- Everything from a matching sender is dropped before the bridge looks at it: beacons, GeoChat,
-  receipts and protocol-version announcements, so an XML-only relay cannot force the mesh back to
-  XML either. Frames arriving on the unicast reply port are filtered the same way.
-- On save, contacts already heard from a newly ignored sender are removed and forgotten at once,
+- Nothing from either list is bridged: beacons, GeoChat, receipts and protocol-version
+  announcements are dropped before the bridge looks at them, so an XML-only relay cannot force the
+  mesh back to XML either. Frames arriving on the unicast reply port are filtered the same way.
+- An address in both lists counts as a TAK Server.
+- On save, contacts already heard from a newly listed address are removed and forgotten at once,
   rather than lingering in rosters, on the air or off it.
-- The settings page counts the messages dropped since the plugin started.
+- The settings page counts the messages received from each list since the plugin started.
 
-This filters by the packet's sender, not by what the CoT claims, so it also ignores any genuine
+This filters by the packet's sender, not by what the CoT claims, so it also drops any genuine
 operator transmitting from that address. It is a traffic filter, not a security control: a sender
 on the segment can use any source address it likes.
+
+### Sending as a relayed operator
+
+An operator may be on two networks at once: ATAK connected to the TAK Server, which relays them onto
+the mesh, and an XMPP client on this server (for instance TAKconvo, which sets the ATAK callsign
+from the account's nickname). Without help, the mesh then sees two operators: the relayed one, and
+the bridge's own contact for the XMPP user.
+
+With *Send as the operator a TAK Server relays* (`plugin.samessage.relayedIdentities`, off by
+default), the bridge reads the TAK Servers' beacons to learn each relayed operator's callsign and
+UID. A user whose nickname is one of those callsigns (ignoring case) then sends to the mesh as that
+operator. The nickname is the one the user's client publishes (XEP-0172, set by Conversations and
+TAKconvo), or failing that their vCard `NICKNAME`:
+
+- Room and one-to-one messages carry the operator's own UID and callsign, so WinTAK shows them from
+  the HUGO already on its map.
+- The bridge does not announce the user as a contact of their own, and withdraws one it announced
+  before the operator was heard.
+- **Replies come back through the bridge.** The relayed contact's own endpoint, `*:-1:stcp`, means
+  "through a TAK Server", which an ATAK or WinTAK on the mesh alone cannot reach. So while the user
+  is signed in, or in a one-to-one conversation, each beacon the TAK Server relays for the operator is re-sent at
+  once with the bridge's reply address (TCP 4242) as its endpoint, position and times unchanged. The
+  copy lands just after the original, so it is the one ATAK keeps, and the reply reaches the user
+  over XMPP, with receipts sent back as the operator. The reply listener opens for this on its own,
+  without *Announce chatting users on the mesh*: the copy is the TAK Server's beacon, not an
+  announcement of the user. A settings save does not interrupt it.
+- Being signed in is enough, so the operator can be written to before the user has written; the
+  online users' nicknames are read again every 30 s. The copies stop once the user has been signed
+  out and quiet for the announcement TTL (900 s), and the TAK Server's own beacons take over again. The operator is never withdrawn, so stopping the bridge
+  leaves them on the map. Copies carry the bridge's flow tag and the original's time, so one relayed
+  back by the TAK Server is not copied again.
+- Only a private conversation's id addresses the user this way: team chat lists every member,
+  relayed operators included, and stays team chat.
+- The operator's own ATAK no longer sees WinTAK's replies in its chat; they arrive in the XMPP
+  client (TAKconvo).
+- Identities are learned only from the listed TAK Servers, never from the mesh itself, so an
+  operator on the radio cannot claim an XMPP user's callsign. They are held in memory, for 24 hours
+  after the last relayed beacon, at most 1,000; if two devices share a callsign, the one heard last
+  wins. The settings page lists the operators heard under *Operators learned from TAK Servers*: the
+  beacon's CoT, the TAK Server it came from, the XMPP user it matches and whether the mesh reaches
+  them through the bridge.
 
 ---
 
@@ -424,14 +472,14 @@ on the segment can use any source address it likes.
 
 Every setting — including the handful the admin console has no field for — can be declared in a
 `<samessage>` block in Openfire's own `conf/openfire.xml`, so a server can be deployed already
-configured. The block is read when the plugin starts, and again whenever **Read the configuration
-file** is pressed on the settings page.
+configured. The block is read when the plugin starts (or is reloaded); the settings page no longer
+has a button to read it again.
 
 ```xml
 <jive>
   <samessage enabled="true">
     <mesh interface="eth1" ttl="8" loopback="false" subdomain="mesh"
-          ignoredSources="192.0.2.15">
+          takServers="192.0.2.15" relayedIdentities="false">
       <sa group="239.2.3.1" port="6969"/>
       <geochat group="224.10.10.1" port="17012"/>
       <unicast port="4242"/>
@@ -459,8 +507,8 @@ file** is pressed on the settings page.
 ```
 
 The file is only ever **read, never written**. What it declares is applied to the ordinary settings,
-so it shows up in the admin console and can be changed there afterwards — until the file is read
-again. Every element and attribute is optional: anything the file does not mention keeps the value
+so it shows up in the admin console and can be changed there afterwards — until the plugin
+starts again. Every element and attribute is optional: anything the file does not mention keeps the value
 it already had, and configuration that exists on the server but not in the file is never removed. A
 partial block is a partial override, not a reset.
 
@@ -471,8 +519,7 @@ up enabled unless it says `enabled="false"` — a room named here need not exist
 waits for it.
 
 Anything the plugin could not use — a misspelled boolean, a room JID that is not one, a number
-outside its allowed range — is skipped, listed on the settings page under *Not applied*, and written
-to `openfire.log`. It never stops the rest of the block from being applied.
+outside its allowed range — is skipped and written to `openfire.log`. It never stops the rest of the block from being applied.
 
 | Element | Covers |
 |---|---|
@@ -508,7 +555,9 @@ ones marked **UI** additionally have a field on an admin page.
 | `plugin.samessage.chat.port` | `17012` | UI | |
 | `plugin.samessage.multicast.ttl` | `8` | UI | Router hops a transmitted CoT may cross (1–255). `1` confines traffic to the local segment and silently drops everything the moment a hop is routed. |
 | `plugin.samessage.multicast.loopback` | `false` | UI | Whether our own transmissions loop back to this host. |
-| `plugin.samessage.ignoredSources` | *(empty)* | UI | Senders whose CoT is dropped on arrival — contacts, chat, receipts and protocol announcements alike: IPv4/IPv6 addresses or subnets, separated by commas or spaces (`203.0.113.5, 198.51.100.0/24`). Host names are refused. See [Ignoring a TAK Server](#ignoring-a-tak-server). |
+| `plugin.samessage.relayedIdentities` | `false` | UI | A user whose nickname (XEP-0172, else vCard `NICKNAME`) is the callsign of an operator one of the `takServers` relays sends to the mesh as that operator, and is not announced; replies come back through a re-sent beacon. See [Sending as a relayed operator](#sending-as-a-relayed-operator). |
+| `plugin.samessage.ignoredSources` | *(empty)* | UI | Senders whose CoT is dropped on arrival — contacts, chat, receipts and protocol announcements alike: IPv4/IPv6 addresses or subnets, separated by commas or spaces (`203.0.113.5, 198.51.100.0/24`). Host names are refused. See [TAK Servers and ignored senders](#tak-servers-and-ignored-senders). |
+| `plugin.samessage.takServers` | *(empty)* | UI | TAK Servers relaying their users onto the mesh, in the same form. Nothing they send is bridged; their beacons only name the operators users may send as. An address also in `ignoredSources` counts as a TAK Server. See [TAK Servers and ignored senders](#tak-servers-and-ignored-senders). |
 | `plugin.samessage.protocolVersion` | `auto` | UI | Wire format: `auto` negotiates per the TAK spec, or pin `0` (XML) / `1` (protobuf). |
 | `plugin.samessage.egressMaxPerMinute` | `60` | UI | Outbound chat messages per minute across the whole bridge (1–6000). Excess is **dropped, not queued**. |
 | `plugin.samessage.contactStaleGraceSeconds` | `60` | UI | Grace added to a contact's own CoT `stale` time before it is treated as gone (0–3600), so one lost packet does not make someone flicker out of a room roster. |
@@ -525,14 +574,14 @@ ones marked **UI** additionally have a field on an admin page.
 | `plugin.samessage.meshPresence` | `false` | UI | Announce chatting users on the mesh as ATAK contacts. Required for operators to reply at all. |
 | `plugin.samessage.receipts` | `true` | UI | Bridge GeoChat delivered/read receipts with XEP-0184 receipts and XEP-0333 markers. See [Delivery](#delivery-receipts-and-retransmits). |
 | `plugin.samessage.retryUntilRead` | `true` | UI | Retransmit one-to-one messages to the mesh until the operator's read receipt arrives. |
-| `plugin.samessage.retryRoomMessages` | `false` | UI | Retransmit room messages too, until anyone's read receipt arrives. |
+| `plugin.samessage.retryRoomMessages` | `false` | | Retransmit room messages too, until anyone's read receipt arrives. |
 | `plugin.samessage.retryIntervalSeconds` | `20` | UI | Wait before the first retransmit (5–600); doubles after each, up to five minutes. |
 | `plugin.samessage.retryWindowSeconds` | `1800` | UI | How long to keep retransmitting before giving up (60–86400). |
 | `plugin.samessage.keepOfflineContacts` | `true` | UI | Keep operators in contact lists, as unavailable, while off the air, and hold messages to them until they are back. See [Operators off the air](#operators-off-the-air). |
 | `plugin.samessage.contactRetentionDays` | `0` | UI | Days off the air before an operator is forgotten (0–3650); `0` keeps them until forgotten by hand. |
 | `plugin.samessage.holdMessagesHours` | `72` | UI | Hours a message waits for its operator before it returns to its sender (0–8760); `0` waits as long as the operator is remembered. |
 | `plugin.samessage.search` | `false` | UI | Answer user searches (XEP-0055) over every known operator. See [Searching the operators](#searching-the-operators). |
-| `plugin.samessage.meshPresenceRooms` | `false` | UI | Also announce this server's users while they are in a room that relays onto the mesh. Needs `meshPresence`. See [Announcing users in bridged rooms](#announcing-users-in-bridged-rooms). |
+| `plugin.samessage.meshPresenceRooms` | `false` | | Also announce this server's users while they are in a room that relays onto the mesh. Needs `meshPresence`. See [Announcing users in bridged rooms](#announcing-users-in-bridged-rooms). |
 | `plugin.samessage.meshTeam` | `White` | UI | ATAK team announced users join — one of ATAK's fixed palette. Its real purpose is map hygiene: pick a team no operator uses and they can hide it. |
 | `plugin.samessage.meshRole` | `Team Member` | | Role shown against announced users. Cosmetic, but ATAK expects the attribute. |
 | `plugin.samessage.meshContactStaleSeconds` | `180` | | How long an announced contact stays valid before ATAK expires it (30–3600). Re-announced well inside the window. |
@@ -561,7 +610,7 @@ a glance:
 | **Bounded waiting** | At most 1,000 operators remembered, 100 messages waiting for one operator and 1,000 in all, each for at most `holdMessagesHours`; a message refused or given up on goes back to its sender with an error, never silently. |
 | **Search for local users only** | Off by default. When on, only this server's users who can see the contact list may search; others get `forbidden`. |
 | **Stored data** | Remembered operators (UID, callsign, team, role, first and last heard) and waiting messages (the whole stanza, body included) are kept in Openfire's database until sent, returned or forgotten. Nothing else the bridge handles is stored. |
-| **Ignored senders** | `ignoredSources` drops every frame from the listed addresses or subnets before any processing, on the multicast groups and the unicast port alike. Literal addresses only, never resolved through DNS. |
+| **Ignored senders and TAK Servers** | `ignoredSources` and `takServers` keep every frame from the listed addresses or subnets out of the bridge before any processing (a TAK Server's beacons only name operators), on the multicast groups and the unicast port alike. Literal addresses only, never resolved through DNS. |
 | **Loop prevention** | Own-UID prefix, `<_flow-tags_>` marker, and recently-seen UID suppression — any one of which stops an echo. |
 | **Nothing written to LDAP/AD** | The plugin's own group holds the contacts; LDAP groups are named only as the *audience*. The group provider is left exactly as configured. |
 | **Nothing persisted per user** | Shared-group roster items live in memory, so a contact going off the air leaves nothing behind in anyone's stored roster. |
@@ -616,7 +665,7 @@ the reverse direction work: an inbound GeoChat naming that UID in `chatgrp` or `
 straight back to the user, so a rename or a nickname change never breaks a conversation.
 
 Position beacons are emitted only for users actually in a private conversation, or in a bridged
-room when *Also announce users while they are in a bridged room* is on, and only when *Announce
+room when `meshPresenceRooms` is on, and only when *Announce
 chatting users on the mesh* is on. Without it, XMPP users cost no recurring radio
 bandwidth and appear on nobody's map.
 
@@ -706,7 +755,7 @@ src/main/resources/
   samessage_i18n.properties              property descriptions (PropertyBundleTest enforces them)
 src/main/database/                       schema scripts Openfire runs when it first loads the plugin
 src/main/webapp/                         three admin console JSPs
-src/test/java/                           292 tests, no server required
+src/test/java/                           321 tests, no server required
 docs/
   java-code-standards.md                 the standard this repo is reviewed against
   design-notes.md                        why the code is the way it is
@@ -761,7 +810,13 @@ Open items:
    clients: that a message held while WinTAK was closed arrives when it is reopened, and that a
    client's user search finds the operators. The other database scripts are tested only on
    HSQLDB.
-5. **The multicast ports are bound to the wildcard address.** UDP 6969 and 17012 accept unicast
+5. **Sending as a relayed operator** (0.4.1, 0.4.2): WinTAK showed a message from the relayed HUGO, and
+   could not reply to the TAK Server's `*:-1:stcp` endpoint from the mesh, which is why the bridge
+   re-sends the beacon. WinTAK's reply then reached the bridge, but only after the user had
+   written first, which is why being signed in now claims the operator. Still to confirm: that
+   WinTAK can write first, that the operator stays put on the map, and what the TAK Server does
+   on hearing the copy from the mesh.
+6. **The multicast ports are bound to the wildcard address.** UDP 6969 and 17012 accept unicast
    datagrams arriving on *any* interface, not only the mesh one, so firewall them to the mesh
    interface on a multi-homed host. Unlike TCP 4242, they cannot simply be bound to one address
    without losing multicast reception on some stacks.
