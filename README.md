@@ -825,12 +825,11 @@ Open items:
    clients: that a message held while WinTAK was closed arrives when it is reopened, and that a
    client's user search finds the operators. The other database scripts are tested only on
    HSQLDB.
-5. **Sending as a relayed operator** (0.4.1, 0.4.2): WinTAK showed a message from the relayed HUGO, and
-   could not reply to the TAK Server's `*:-1:stcp` endpoint from the mesh, which is why the bridge
-   re-sends the beacon. WinTAK's reply then reached the bridge, but only after the user had
-   written first, which is why being signed in now claims the operator. Still to confirm: that
-   WinTAK can write first, that the operator stays put on the map, and what the TAK Server does
-   on hearing the copy from the mesh.
+5. **Sending as a relayed operator** (0.4.2): confirmed live with WinTAK on the mesh and ATAK with
+   TAKconvo behind a TAK Server. WinTAK receives from the relayed HUGO, replies, and can write
+   first, and every message reaches the XMPP user. Still to confirm: what a TAK Server that also
+   listens to the mesh does with the bridge's copies of its beacons when the firewall rule the
+   settings page suggests (0.4.3) is not in place.
 6. **The multicast ports are bound to the wildcard address.** UDP 6969 and 17012 accept unicast
    datagrams arriving on *any* interface, not only the mesh one, so firewall them to the mesh
    interface on a multi-homed host. Unlike TCP 4242, they cannot simply be bound to one address
