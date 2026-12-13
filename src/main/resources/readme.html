@@ -54,6 +54,24 @@
     to an ATAK chatroom or team from the room's <em>ATAK Bridge</em> settings page.
 </p>
 
+<h2>Mesh operators in XMPP</h2>
+
+<p>
+    Every operator heard on the mesh gets an XMPP address, <code>&lt;callsign&gt;@mesh.&lt;domain&gt;</code>,
+    without an Openfire account. Users can write to it when one-to-one chat is on, whether or not
+    operators are put in contact lists. <em>Add after callsign</em> is in this section and names
+    them wherever Openfire shows them.
+</p>
+
+<p>
+    <em>Let TAK clients look up mesh operators</em> (off by default) lets clients such as TAKconvo
+    ask the mesh service for every operator's CoT UID, callsign and address, and be told as
+    operators come, go and change callsign. TAKconvo uses it to add the XMPP address to the ATAK
+    contacts it sees through a TAK Server. Nothing is put in contact lists. Only this server's users
+    may use it, and only the groups in <em>Who can look them up</em> when it names any. The
+    protocol is described in <code>docs/takconvo-mesh-contacts.md</code> in the plugin's source.
+</p>
+
 <h2>Mesh operators in contact lists</h2>
 
 <p>
@@ -315,7 +333,8 @@
               staleSeconds="180" activeTtlSeconds="900" firstMessageDelayMillis="200"/&gt;
     &lt;delivery receipts="true" retryUntilRead="true" retryRooms="false"
               retryIntervalSeconds="20" retryWindowSeconds="1800"/&gt;
-    &lt;contacts keepOffline="true" retentionDays="0" holdMessagesHours="72" search="false"/&gt;
+    &lt;contacts keepOffline="true" retentionDays="0" holdMessagesHours="72" search="false"
+              feed="false" feedVisibleTo=""/&gt;
     &lt;defaults direction="BOTH" occupants="true"&gt;
       &lt;rule pattern="cyan-*" chatroom="Cyan"/&gt;
       &lt;rule pattern="mesh-*" chatroom="All Chat Rooms"/&gt;

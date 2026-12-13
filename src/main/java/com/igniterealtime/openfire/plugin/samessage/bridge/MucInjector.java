@@ -32,6 +32,7 @@ public class MucInjector {
     private static final String NS_MUC = "http://jabber.org/protocol/muc";
 
     private volatile MeshComponent component;
+    private volatile MeshContactFeed contactFeed;
 
     /**
      * Claims the mesh domain, then clears out occupants a previous run left behind. A mesh occupant
@@ -42,12 +43,14 @@ public class MucInjector {
             // Already registered, but the directory may have been rebuilt since.
             component.setDirectory(directory);
             component.setNicknameSuffix(nicknameSuffix);
+            component.setContactFeed(contactFeed);
             return;
         }
         stop();
         MeshComponent registering = new MeshComponent(subdomain);
         registering.setDirectory(directory);
         registering.setNicknameSuffix(nicknameSuffix);
+        registering.setContactFeed(contactFeed);
         if (!registering.register()) return;
         component = registering;
 
@@ -68,6 +71,13 @@ public class MucInjector {
         }
         component.unregister();
         component = null;
+    }
+
+    /** Hands the contact-list feed to this component and to any it registers later. */
+    public void setContactFeed(MeshContactFeed feed) {
+        this.contactFeed = feed;
+        MeshComponent c = component;
+        if (c != null) c.setContactFeed(feed);
     }
 
     /** Null until {@link #start} has claimed the domain; callers must tolerate that. */

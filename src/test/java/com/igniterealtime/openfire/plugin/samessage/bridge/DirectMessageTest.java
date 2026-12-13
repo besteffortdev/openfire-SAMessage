@@ -90,6 +90,20 @@ class DirectMessageTest {
         }
 
         @Test
+        @DisplayName("an address with the resource still reaches an operator who changed callsign")
+        void resourceSurvivesRename() {
+            MeshContactRegistry registry = registryWith(WINTAK_UID, "BLAZER");
+            registry.touch(WINTAK_UID, "COBRA");
+            DirectMessageBridge bridge = new DirectMessageBridge(registry, egress(), null, null, null);
+
+            MeshContact found = bridge.lookup(mesh("blazer", MeshComponent.resourceFor(WINTAK_UID)));
+            assertNotNull(found);
+            assertEquals("COBRA", found.callsign);
+            // The bare old address names nobody any more: only the resource carries over.
+            assertNull(bridge.lookup(mesh("blazer", null)));
+        }
+
+        @Test
         @DisplayName("a bare address reaches one of the holders rather than nobody")
         void bareAddressStillResolves() {
             // A contact list holds bare JIDs, so this is the ordinary case, not an edge one.

@@ -14,6 +14,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 - [Requirements](#requirements)
 - [Build](#build) · [Install](#install) · [Quick start](#quick-start)
 - [Admin console reference](#admin-console-reference)
+- [Mesh operators in XMPP](#mesh-operators-in-xmpp) · [Looking up operators from TAK clients](#looking-up-operators-from-tak-clients)
 - [Mesh operators in contact lists](#mesh-operators-in-contact-lists)
 - [One-to-one chat with operators](#one-to-one-chat-with-operators)
 - [Operators off the air](#operators-off-the-air) · [Searching the operators](#searching-the-operators)
@@ -54,6 +55,10 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 - **Named by callsign, not by address** — an operator shows as `BLAZER-mesh` rather than the
   flattened routing address, in contact lists and user cards alike. The suffix is configurable and
   can be emptied.
+- **Mesh contact feed for TAK clients** — optionally, clients such as TAKconvo can ask the mesh
+  service for every operator's CoT UID, callsign and XMPP address, and be told as operators come,
+  go and change callsign, without anything being put in contact lists. See
+  [Looking up operators from TAK clients](#looking-up-operators-from-tak-clients).
 - **One-to-one chat, both directions** — a user can message an operator with no room binding
   involved, and the operator can reply. The two directions do not use the same transport; see
   [One-to-one chat with operators](#one-to-one-chat-with-operators).
@@ -101,7 +106,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 
 ```bash
 mvn package             # → target/samessage.jar (the Openfire plugin archive, ~180 KB)
-mvn test                # 321 tests, no server required
+mvn test                # 336 tests, no server required
 mvn -o clean package    # must also pass: offline builds are a supported path
 ```
 
@@ -158,7 +163,7 @@ the same material written for an administrator rather than a maintainer.
 
 | Page | Where | What it does |
 |---|---|---|
-| **ATAK Bridge** | Group Chat → *Settings* | Master switch, interface, multicast groups and ports, wire-format and rate settings, contact-list and one-to-one switches. Live status: bridge state, per-channel received/undecodable/sent/errors, ingress and egress drop reasons with the reason for each, negotiated TAK version and peer count, contacts on the mesh with each one's address, and the operators learned from TAK Servers with their CoT. The status sections refresh every 5 seconds without touching the settings form. |
+| **ATAK Bridge** | Group Chat → *Settings* | Master switch, interface, multicast groups and ports, wire-format and rate settings, how operators are named in XMPP and whether TAK clients may look them up, contact-list and one-to-one switches. Live status: bridge state, per-channel received/undecodable/sent/errors, ingress and egress drop reasons with the reason for each, negotiated TAK version and peer count, contacts on the mesh with each one's address, and the operators learned from TAK Servers with their CoT. The status sections refresh every 5 seconds without touching the settings form. |
 | **ATAK Bridge Defaults** | Group Chat → *Settings* | Glob rules mapping room names to ATAK conversations, applied at room creation. First match wins. |
 | **ATAK Bridge** *(per room)* | Group Chat → Room Summary → a room | Bind this room: enable, ATAK conversation, message flow (both ways / in only / out only), whether mesh contacts appear in the occupant list, and a per-room outbound limit. Also unbinds. |
 
@@ -166,12 +171,12 @@ All three pages are CSRF-protected through the plugin descriptor's `<csrfProtect
 
 ---
 
-## Mesh operators in contact lists
+## Mesh operators in XMPP
 
-Switch on *Show mesh operators in users' contact lists* and each operator heard on the mesh appears
-in ordinary users' rosters, online while on the air and unavailable while off it, with their ATAK
-team as their status. Off by default: it writes group membership and changes what every user
-on the server sees.
+Every operator heard on the mesh gets an XMPP address, `<callsign>@mesh.<domain>`, served by the
+plugin's component; **no Openfire account is created**. Users can write to that address when
+one-to-one chat is on, whether or not operators are put in contact lists — the settings page keeps
+the two apart, under *Mesh operators in XMPP* and *Contact lists*.
 
 **Naming.** Operators are named by the **callsign** their client beacons — in contact lists and in
 user cards alike — with *Add after callsign* appended (`-mesh` by default), so BLAZER reads as
@@ -181,7 +186,38 @@ This is what an operator is *called*, not where they are *addressed*. The routin
 `<callsign>@mesh.<domain>` with the callsign flattened — "Alpha 1" becomes `alpha-1` — so without a
 name to show, clients display the flattened form. Renaming changes nothing about delivery; the
 component answers `vcard-temp` and registers a `UserNameProvider` for its domain, which is what a
-contact list and a user card actually read.
+contact list and a user card actually read. Two operators with one callsign share the node and are
+told apart by the resource, a hash of their CoT UID.
+
+### Looking up operators from TAK clients
+
+With *Let TAK clients look up mesh operators* (`plugin.samessage.contactFeed`, off by default) the
+mesh service answers a small protocol, namespace `urn:x-samessage:mesh-contacts:0`, advertised in
+its disco#info. A client lists every operator — CoT UID, callsign, display name, bare JID and
+resource, team, role, on or off the air — or looks some up by UID or callsign, and can subscribe to
+be pushed each change: an operator appearing, changing callsign (with the old address) or team,
+going off the air, or being removed. Pushes go to the subscribing resource only, and stop on
+unsubscribe, when the client's session ends, or when a push comes back as an error.
+
+Every answer and push carries a version. A client that reconnects with the version it stored gets
+only what changed since; one the server cannot answer from (from before a restart, or too old) gets
+the complete list. About a second of changes goes out as one push, so a mesh coming up wakes a phone
+once rather than once per operator. The resource of an operator's address is a hash of their UID and
+never changes, and the component finds the operator by it first, so a message sent to an address
+from before a callsign change still arrives.
+
+It exists for TAKconvo, which sees mesh operators as ATAK contacts relayed by a TAK Server: the CoT
+UID it sees is the one the bridge knows, so it can attach the XMPP address to the contact and chat
+with the operator over XMPP. Only this server's users may use it, and only those in *Who can look
+them up* when that names groups. The protocol is specified for client developers in
+[docs/takconvo-mesh-contacts.md](docs/takconvo-mesh-contacts.md).
+
+## Mesh operators in contact lists
+
+Switch on *Show mesh operators in users' contact lists* and each operator heard on the mesh appears
+in ordinary users' rosters, online while on the air and unavailable while off it, with their ATAK
+team as their status. Off by default: it writes group membership and changes what every user
+on the server sees. Off, operators keep their address; see [Mesh operators in XMPP](#mesh-operators-in-xmpp).
 
 **How the sharing works.** Through Openfire's own Contact List (Roster) Sharing. The plugin owns one
 group — `ATAK Mesh` by default — and keeps its membership equal to the operators on the air plus
@@ -508,7 +544,8 @@ has a button to read it again.
               staleSeconds="180" activeTtlSeconds="900" firstMessageDelayMillis="200"/>
     <delivery receipts="true" retryUntilRead="true" retryRooms="false"
               retryIntervalSeconds="20" retryWindowSeconds="1800"/>
-    <contacts keepOffline="true" retentionDays="0" holdMessagesHours="72" search="false"/>
+    <contacts keepOffline="true" retentionDays="0" holdMessagesHours="72" search="false"
+              feed="false" feedVisibleTo=""/>
     <defaults direction="BOTH" occupants="true">
       <rule pattern="cyan-*" chatroom="Cyan"/>
       <rule pattern="mesh-*" chatroom="All Chat Rooms"/>
@@ -543,7 +580,7 @@ outside its allowed range — is skipped and written to `openfire.log`. It never
 | `<roster>` | *Contact lists* — how the mesh appears inside Openfire. Carries `directMessages` too, which has lived there since it was added. `visibleTo=""` is meaningful (everybody) and different from unset. |
 | `<presence>` | The other direction — how this server appears **on** the mesh: whether users are announced at all, under what team and role, and for how long. |
 | `<delivery>` | Receipts and retransmits. |
-| `<contacts>` | Operators off the air: whether they are kept, for how many days, how long messages wait for them, and search. |
+| `<contacts>` | Operators off the air: whether they are kept, for how many days, how long messages wait for them, search, and the contact feed for TAK clients (`feed`, `feedVisibleTo`). |
 | `<defaults>` / `<rooms>` | Room-creation rules and explicit per-room bindings. |
 
 `team` is checked against ATAK's fixed palette and stored in the client's own spelling, so
@@ -595,6 +632,8 @@ ones marked **UI** additionally have a field on an admin page.
 | `plugin.samessage.keepOfflineContacts` | `true` | UI | Keep operators in contact lists, as unavailable, while off the air, and hold messages to them until they are back. See [Operators off the air](#operators-off-the-air). |
 | `plugin.samessage.contactRetentionDays` | `0` | UI | Days off the air before an operator is forgotten (0–3650); `0` keeps them until forgotten by hand. |
 | `plugin.samessage.holdMessagesHours` | `72` | UI | Hours a message waits for its operator before it returns to its sender (0–8760); `0` waits as long as the operator is remembered. |
+| `plugin.samessage.contactFeed` | `false` | UI | Let this server's users look up every operator's CoT UID, callsign and XMPP address, and subscribe to changes. See [Looking up operators from TAK clients](#looking-up-operators-from-tak-clients). |
+| `plugin.samessage.contactFeedVisibleTo` | *(empty)* | UI | Comma-separated groups whose members may use the contact feed; empty means every user of this server. |
 | `plugin.samessage.search` | `false` | UI | Answer user searches (XEP-0055) over every known operator. See [Searching the operators](#searching-the-operators). |
 | `plugin.samessage.meshPresenceRooms` | `false` | | Also announce this server's users while they are in a room that relays onto the mesh. Needs `meshPresence`. See [Announcing users in bridged rooms](#announcing-users-in-bridged-rooms). |
 | `plugin.samessage.meshTeam` | `White` | UI | ATAK team announced users join — one of ATAK's fixed palette. Its real purpose is map hygiene: pick a team no operator uses and they can hide it. |
@@ -760,6 +799,7 @@ src/main/java/.../samessage/
     MeshComponent                        the mesh.<domain> XMPP component
     HeldMessages                         messages waiting for an operator off the air
     MeshSearch                           the XEP-0055 search over known operators
+    MeshContactFeed                      the contact feed TAKconvo reads
     MeshRosterGroup                      the shared group behind contact lists
     MeshContactBeacon                    announces XMPP users onto the mesh
     MeshPresenceBridge, MucInjector      who occupies which room, and the mechanics
@@ -770,10 +810,11 @@ src/main/resources/
   samessage_i18n.properties              property descriptions (PropertyBundleTest enforces them)
 src/main/database/                       schema scripts Openfire runs when it first loads the plugin
 src/main/webapp/                         three admin console JSPs
-src/test/java/                           321 tests, no server required
+src/test/java/                           336 tests, no server required
 docs/
   java-code-standards.md                 the standard this repo is reviewed against
   design-notes.md                        why the code is the way it is
+  takconvo-mesh-contacts.md              the contact-feed protocol, for client developers
 ```
 
 ---

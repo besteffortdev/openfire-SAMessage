@@ -57,6 +57,7 @@ public class MeshComponent implements Component {
     private volatile boolean registered;
     private volatile MeshDirectory directory;
     private volatile String nicknameSuffix = "-mesh";
+    private volatile MeshContactFeed contactFeed;
 
     public MeshComponent(String subdomain) {
         // Lower-cased like every JID domain, or isMeshJid would never match and our traffic would loop.
@@ -112,6 +113,16 @@ public class MeshComponent implements Component {
     /** Sets the text appended to every callsign; empty means the callsign alone. */
     public void setNicknameSuffix(String suffix) {
         this.nicknameSuffix = suffix == null ? "" : suffix;
+    }
+
+    /** The text appended to every callsign; empty for the callsign alone. */
+    public String nicknameSuffix() {
+        return nicknameSuffix;
+    }
+
+    /** Serves the mesh contact list to clients that ask; null leaves it unanswered. */
+    public void setContactFeed(MeshContactFeed feed) {
+        this.contactFeed = feed;
     }
 
     /**
@@ -410,14 +421,23 @@ public class MeshComponent implements Component {
         XMPPServer.getInstance().getPacketRouter().route(packet);
     }
 
-    /** Answers disco#info, disco#items, vCard and, when it is on, search requests; refuses every other IQ. */
+    /**
+     * Answers disco#info, disco#items, vCard and, when they are on, search and contact-list requests;
+     * refuses every other IQ.
+     */
     private void handleIq(IQ iq) {
-        if (iq.getType() != IQ.Type.get && iq.getType() != IQ.Type.set) return;   // result / error
+        MeshContactFeed feed = contactFeed;
+        if (iq.getType() != IQ.Type.get && iq.getType() != IQ.Type.set) {
+            // A result or error: the only ones we expect answer our contact-list pushes.
+            if (feed != null) feed.onResponse(iq);
+            return;
+        }
 
         Element child = iq.getChildElement();
         String namespace = child == null ? null : child.getNamespaceURI();
         MeshDirectory d = directory;
-        boolean search = d != null && d.searchEnabled() && iq.getTo() != null && iq.getTo().getNode() == null;
+        boolean toService = iq.getTo() != null && iq.getTo().getNode() == null;
+        boolean search = d != null && d.searchEnabled() && toService;
 
         IQ reply = IQ.createResultIQ(iq);
         if (IQ.Type.get == iq.getType() && NS_DISCO_INFO.equals(namespace)) {
@@ -434,7 +454,12 @@ public class MeshComponent implements Component {
                 directoryIdentity.addAttribute("name", "ATAK mesh operators");
                 query.addElement("feature").addAttribute("var", MeshSearch.NS_SEARCH);
             }
+            if (toService && feed != null && feed.advertisedTo(iq.getFrom())) {
+                query.addElement("feature").addAttribute("var", MeshContactFeed.NS);
+            }
             query.addElement("feature").addAttribute("var", NS_DISCO_INFO);
+        } else if (toService && feed != null && MeshContactFeed.NS.equals(namespace)) {
+            reply = feed.handle(iq);
         } else if (search && MeshSearch.NS_SEARCH.equals(namespace)) {
             reply = answerSearch(iq, d);
         } else if (IQ.Type.get == iq.getType() && NS_DISCO_ITEMS.equals(namespace)) {

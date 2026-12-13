@@ -345,3 +345,42 @@ remembered before transmitting, because with loopback or a repeater the echo can
   separate component: the federation plugin already owns `directory.<domain>`. The form and result
   fields copy that directory's, because the user's client was changed to search every directory and
   reads them the same way.
+
+## Mesh contact feed (0.5.0)
+
+- **Why a feed at all.** ATAK with TAKconvo, connected to a TAK Server, sees mesh operators as ATAK
+  contacts relayed by that server, with no `xmppUsername`, and cannot message them: the TAK Server
+  routes direct messages only to its own streaming clients (5.8, read from the server's code), and
+  the operators' clients cannot reach a server-relayed contact either. The bridge already gives each
+  operator an address; the feed tells TAKconvo which UID has which address.
+- **Keyed by CoT UID.** The TAK Server relays the operator's own beacon, so the UID TAKconvo sees is
+  the one the bridge knows. A callsign plus the suffix was the first idea, but the address node is a
+  lossy rendering of the callsign and two operators can share one; the UID is exact.
+- **A custom namespace on the component, not PubSub or the roster.** The roster is exactly what the
+  admin wanted to keep separate: operators must be addressable without being pushed into anyone's
+  contact list. PubSub would need nodes, access models and item storage in Openfire's service for a
+  list that already lives in memory. The namespace uses the experimental `urn:x-` form because it is
+  private to this plugin.
+- **Pushes are IQ sets to one resource.** A message would show up in every client of the user, some
+  of which render headlines. An IQ needs an answer, and an error answer is the unsubscribe signal;
+  the session is also checked before each push, so a client that vanished is dropped without a
+  round trip.
+- **Pushes follow the registry's events, not beacons.** Appearance, rename or team change, expiry,
+  forgetting: a few stanzas per operator per session instead of one per beacon.
+- **Versions, not just pushes.** A phone reconnects often and a push can overtake the answer to a
+  subscribe. Every answer and push carries a version, so a client ignores what it already has,
+  catches up from the version it stored, and spots a gap in a chain of pushes. The journal keeps
+  each operator's latest change only, which is all a client needs and bounds it by operators rather
+  than by events; it holds more than the live and remembered limits together, so it only forgets
+  operators removed long ago, and a client behind that gets the complete list. The first version is
+  the clock in microseconds, so versions keep increasing across restarts without being stored, and a
+  stored version from an earlier run is recognised as too old rather than misread.
+- **A second's changes per push.** One IQ per operator per subscriber woke every phone 50 times
+  when a mesh came up. Pushes are built from the journal, so a burst collapses to each operator's
+  latest state, chained in slices of 100 so no stanza grows without bound.
+- **The resource decides first.** The node follows the callsign, so a rename invalidated every
+  address a client held; the resource is a hash of the UID and stable. Matching by resource first
+  makes an old full address still reach its operator; only a hash collision falls back to the node.
+- **The suffix moved to its own section.** It names operators wherever Openfire shows them, which
+  is independent of contact-list sharing; the settings page now says so by grouping it with the
+  addresses and the feed.

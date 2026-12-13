@@ -105,9 +105,11 @@ public class DirectMessageBridge implements MeshDirectory {
     }
 
     /**
-     * The operator behind {@code <callsign>@mesh.<domain>}, matched on the JID node recomputed from
-     * each contact, since the node is a lossy rendering of the callsign. A resource, when present,
-     * picks between operators who share a callsign; otherwise the first match wins.
+     * The operator behind {@code <callsign>@mesh.<domain>[/<uid hash>]}. The resource, a hash of the
+     * CoT UID, never changes, so when present it decides on its own: a message to an address whose
+     * callsign has since changed still reaches its operator. Only if two operators' hashes collide
+     * does the node choose between them. Without a resource the node, recomputed from each contact
+     * because it is a lossy rendering of the callsign, decides, and the first match wins.
      */
     @Override
     public MeshContact lookup(JID meshJid) {
@@ -126,13 +128,16 @@ public class DirectMessageBridge implements MeshDirectory {
 
         String node = meshJid.getNode();
         String resource = meshJid.getResource();
+        boolean byResource = resource != null && !resource.isBlank();
         T firstMatch = null;
 
         for (T candidate : candidates) {
             String uid = uidOf.apply(candidate);
-            if (!node.equals(MeshComponent.nodeFor(uid, nameOf.apply(candidate)))) continue;
-            if (resource != null && !resource.isBlank()) {
-                if (resource.equals(MeshComponent.resourceFor(uid))) return candidate;
+            boolean nodeMatches = node.equals(MeshComponent.nodeFor(uid, nameOf.apply(candidate)));
+            if (byResource) {
+                if (!resource.equals(MeshComponent.resourceFor(uid))) continue;
+                if (nodeMatches) return candidate;
+            } else if (!nodeMatches) {
                 continue;
             }
             if (firstMatch == null) firstMatch = candidate;

@@ -4,7 +4,9 @@
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.SAMessageProperties" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatEgress" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.GeoChatIngress" %>
+<%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.MeshContactFeed" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.bridge.MeshRosterGroup" %>
+<%@ page import="org.jivesoftware.openfire.XMPPServer" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.cot.CotXml" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.KnownContact" %>
 <%@ page import="com.igniterealtime.openfire.plugin.samessage.mesh.KnownContacts" %>
@@ -65,6 +67,8 @@
             setFlag(request, "rosterSharing", SAMessageProperties.ROSTER_SHARING);
             setText(request, "rosterGroup", SAMessageProperties.ROSTER_GROUP);
             setText(request, "rosterVisibleTo", SAMessageProperties.ROSTER_VISIBLE_TO);
+            setFlag(request, "contactFeed", SAMessageProperties.CONTACT_FEED);
+            setText(request, "contactFeedVisibleTo", SAMessageProperties.CONTACT_FEED_VISIBLE_TO);
             setFlag(request, "directMessages", SAMessageProperties.DIRECT_MESSAGES);
             setFlag(request, "meshPresence", SAMessageProperties.MESH_PRESENCE);
             setFlag(request, "receipts", SAMessageProperties.RECEIPTS);
@@ -619,6 +623,67 @@ iptables -I INPUT -s <%= fromBridge %> -d <%= chatGroup %> -p udp --dport <%= SA
     </div>
 
     <br>
+    <div class="jive-contentBoxHeader">Mesh operators in XMPP</div>
+    <div class="jive-contentBox">
+        <%
+            String meshDomain = SAMessageProperties.MESH_SUBDOMAIN.getValue() + "."
+                + XMPPServer.getInstance().getServerInfo().getXMPPDomain();
+            MeshContactFeed feed = manager.getContactFeed();
+        %>
+        <p><span class="jive-description">
+            Every operator heard on the mesh gets an XMPP address without an Openfire account:
+            BLAZER is <em>blazer@<%= StringUtils.escapeHTMLTags(meshDomain) %></em>. Users can write
+            to that address when <em>One-to-one chat</em> is on, whether or not the operators are
+            put in contact lists.
+        </span></p>
+        <table cellpadding="3" cellspacing="0" border="0" width="100%">
+            <tr>
+                <td nowrap><label for="meshNicknameSuffix">Add after callsign:</label></td>
+                <td>
+                    <input type="text" name="meshNicknameSuffix" id="meshNicknameSuffix" size="16"
+                           value="<%= StringUtils.escapeForXML(SAMessageProperties.MESH_NICKNAME_SUFFIX.getValue()) %>">
+                    <br>
+                    <span class="jive-description">
+                        Operators are named by their callsign wherever Openfire shows them. This is
+                        added after it, so BLAZER shows as <em>BLAZER-mesh</em>. Empty for the
+                        callsign alone. The address does not change.
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td width="1%" nowrap>
+                    <input type="checkbox" name="contactFeed" id="contactFeed"
+                           <%= SAMessageProperties.CONTACT_FEED.getValue() ? "checked" : "" %>>
+                </td>
+                <td>
+                    <label for="contactFeed"><b>Let TAK clients look up mesh operators</b></label><br>
+                    <span class="jive-description">
+                        Clients such as TAKconvo can ask <em><%= StringUtils.escapeHTMLTags(meshDomain) %></em>
+                        for every operator's CoT UID, callsign and address, and be told as operators
+                        come, go and change callsign. TAKconvo uses it to add the XMPP address to the
+                        ATAK contacts it sees through a TAK Server. Nothing is put in contact lists.
+                        <% if (feed != null) { %>
+                            <b><%= feed.subscriberCount() %></b> client(s) following changes;
+                            <%= feed.pushCount() %> change(s) sent.
+                        <% } %>
+                    </span>
+                </td>
+            </tr>
+            <tr>
+                <td nowrap><label for="contactFeedVisibleTo">Who can look them up:</label></td>
+                <td>
+                    <input type="text" name="contactFeedVisibleTo" id="contactFeedVisibleTo" size="40"
+                           value="<%= StringUtils.escapeForXML(SAMessageProperties.CONTACT_FEED_VISIBLE_TO.getValue()) %>">
+                    <br>
+                    <span class="jive-description">
+                        Groups whose members may look them up, comma-separated; empty means every
+                        user of this server. Users of other servers never can.
+                    </span>
+                </td>
+            </tr>
+        </table>
+    </div>
+
     <div class="jive-contentBoxHeader">Contact lists</div>
     <div class="jive-contentBox">
         <%
@@ -638,7 +703,7 @@ iptables -I INPUT -s <%= fromBridge %> -d <%= chatGroup %> -p udp --dport <%= SA
                     <label for="rosterSharing"><b>Show mesh operators in users' contact lists</b></label><br>
                     <span class="jive-description">
                         Operators appear in contact lists as they come and go. Nothing is written
-                        to LDAP.
+                        to LDAP. Off, they stay reachable at their address all the same.
                         <% if (sharedCount >= 0) { %>
                             Sharing <b><%= sharedCount %></b> contact(s).
                         <% } %>
@@ -666,19 +731,6 @@ iptables -I INPUT -s <%= fromBridge %> -d <%= chatGroup %> -p udp --dport <%= SA
                     <span class="jive-description">
                         Groups whose members see the operators, comma-separated; empty means
                         everybody. LDAP group names go here and are never modified.
-                    </span>
-                </td>
-            </tr>
-            <tr>
-                <td nowrap><label for="meshNicknameSuffix">Add after callsign:</label></td>
-                <td>
-                    <input type="text" name="meshNicknameSuffix" id="meshNicknameSuffix" size="16"
-                           value="<%= StringUtils.escapeForXML(SAMessageProperties.MESH_NICKNAME_SUFFIX.getValue()) %>">
-                    <br>
-                    <span class="jive-description">
-                        Operators are named by their callsign in contact lists and user cards.
-                        This is added after it, so BLAZER shows as <em>BLAZER-mesh</em>. Empty for
-                        the callsign alone.
                     </span>
                 </td>
             </tr>

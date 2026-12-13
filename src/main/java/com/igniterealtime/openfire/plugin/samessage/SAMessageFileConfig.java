@@ -214,14 +214,20 @@ public class SAMessageFileConfig {
                 SAMessageProperties.FIRST_MESSAGE_DELAY_MILLIS, warnings);
     }
 
-    /** {@code <contacts>}: keeping operators who are off the air, the messages held for them, and search. */
+    /**
+     * {@code <contacts>}: keeping operators who are off the air, the messages held for them, search,
+     * and the contact feed for clients such as TAKconvo.
+     */
     private int applyContacts(Element contacts, List<String> warnings) {
         if (contacts == null) return 0;
 
         return applyBool(contacts, "keepOffline", SAMessageProperties.KEEP_OFFLINE_CONTACTS, warnings)
             + applyInt(contacts, "retentionDays", SAMessageProperties.CONTACT_RETENTION_DAYS, warnings)
             + applyInt(contacts, "holdMessagesHours", SAMessageProperties.HOLD_MESSAGES_HOURS, warnings)
-            + applyBool(contacts, "search", SAMessageProperties.SEARCH, warnings);
+            + applyBool(contacts, "search", SAMessageProperties.SEARCH, warnings)
+            + applyBool(contacts, "feed", SAMessageProperties.CONTACT_FEED, warnings)
+            + applyString(contacts, "feedVisibleTo", SAMessageProperties.CONTACT_FEED_VISIBLE_TO,
+                ANYTHING, null, warnings);
     }
 
     /** {@code <delivery>}: receipts, and retransmitting messages until the mesh has read them. */

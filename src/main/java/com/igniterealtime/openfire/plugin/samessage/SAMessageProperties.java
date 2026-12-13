@@ -191,6 +191,17 @@ public final class SAMessageProperties {
     public static final SystemProperty<Integer> HOLD_MESSAGES_HOURS =
         intProp("plugin.samessage.holdMessagesHours", 72, 0, 8760);
 
+    /**
+     * Whether the mesh component tells XMPP clients which operators it knows and their addresses, and
+     * pushes changes to clients that subscribe; TAKconvo uses it to attach XMPP addresses to ATAK contacts.
+     */
+    public static final SystemProperty<Boolean> CONTACT_FEED =
+        boolProp("plugin.samessage.contactFeed", false);
+
+    /** Comma-separated groups whose members may read the contact feed; empty means every local user. */
+    public static final SystemProperty<String> CONTACT_FEED_VISIBLE_TO =
+        stringProp("plugin.samessage.contactFeedVisibleTo", "");
+
     /** Whether the mesh component answers user searches (XEP-0055) over every known operator. */
     public static final SystemProperty<Boolean> SEARCH =
         boolProp("plugin.samessage.search", false);

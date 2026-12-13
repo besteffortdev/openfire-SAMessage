@@ -8,6 +8,7 @@ import com.igniterealtime.openfire.plugin.samessage.bridge.LoopGuard;
 import com.igniterealtime.openfire.plugin.samessage.bridge.MeshContactBeacon;
 import com.igniterealtime.openfire.plugin.samessage.bridge.MeshPresenceBridge;
 import com.igniterealtime.openfire.plugin.samessage.bridge.MeshRetryQueue;
+import com.igniterealtime.openfire.plugin.samessage.bridge.MeshContactFeed;
 import com.igniterealtime.openfire.plugin.samessage.bridge.MeshRosterGroup;
 import com.igniterealtime.openfire.plugin.samessage.bridge.MucInjector;
 import com.igniterealtime.openfire.plugin.samessage.bridge.XmppReadTracker;
@@ -105,6 +106,7 @@ public class SAMessageManager implements CotListener {
     private MeshContactBeacon contactBeacon;
     private UnicastCotServer unicast;
     private MeshPresenceBridge presenceBridge;
+    private MeshContactFeed contactFeed;
     private MucEventBridge mucListener;
     private MeshRetryQueue retryQueue;
     private XmppReadTracker readTracker;
@@ -185,9 +187,16 @@ public class SAMessageManager implements CotListener {
         ingress.setDirect(directMessages);
         egress.indexUsers();
 
+        // Tells clients such as TAKconvo which operators there are and the address of each.
+        contactFeed = new MeshContactFeed(contacts, known, injector::component, router,
+            jid -> SessionManager.getInstance().getSession(jid) != null,
+            SAMessageManager::mayReadContactFeed, SAMessageProperties.CONTACT_FEED::getValue);
+        injector.setContactFeed(contactFeed);
+
         // Before the MUC listener, which asks the injector on every room event whether a JID is ours.
         injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue(), directMessages,
             SAMessageProperties.MESH_NICKNAME_SUFFIX.getValue());
+        contactFeed.settingsChanged();
 
         // Before the roster group starts, which keeps exactly the contacts this bridge says belong.
         presenceBridge = new MeshPresenceBridge(bindings, contacts, injector, rosterGroup, known);
@@ -197,6 +206,8 @@ public class SAMessageManager implements CotListener {
         contacts.addListener(new BackOnAir());
         known.addListener(presenceBridge);
         known.addListener(this::onForgotten);
+        contacts.addListener(contactFeed);
+        known.addListener(contactFeed);
 
         // Before the MUC listener, which runs its roster work on this thread rather than Openfire's.
         scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -206,6 +217,8 @@ public class SAMessageManager implements CotListener {
         });
 
         configureFirstMessageDelay();
+        // A second's changes go to subscribers as one push; without the scheduler they go at once.
+        contactFeed.setDelayer((millis, task) -> scheduler.schedule(task, millis, TimeUnit.MILLISECONDS));
 
         mucListener = new MucEventBridge(bindings, defaults, egress, presenceBridge, contactBeacon,
             injector, scheduler);
@@ -239,6 +252,9 @@ public class SAMessageManager implements CotListener {
         stopStep("empty the shared contact-list group", rosterGroup::stop);
         stopTransport();
         stopStep("store the known mesh contacts", () -> known.flush(contacts));
+        stopStep("drop the contact-list subscribers", () -> {
+            if (contactFeed != null) contactFeed.clear();
+        });
         if (scheduler != null) {
             scheduler.shutdownNow();
             scheduler = null;
@@ -254,6 +270,22 @@ public class SAMessageManager implements CotListener {
         } catch (RuntimeException e) {
             Log.warn("could not {}", what, e);
         }
+    }
+
+    /** This server's users, and of those only the groups the contact feed is limited to. */
+    static boolean mayReadContactFeed(JID user) {
+        if (user == null || user.getNode() == null) return false;
+        try {
+            if (!XMPPServer.getInstance().isLocal(user)) return false;
+        } catch (RuntimeException e) {
+            return false;
+        }
+        return MeshRosterGroup.inAudience(SAMessageProperties.CONTACT_FEED_VISIBLE_TO.getValue(), user);
+    }
+
+    /** The contact-list feed for XMPP clients; null before the bridge has started. */
+    public MeshContactFeed getContactFeed() {
+        return contactFeed;
     }
 
     /** Brings the shared contact-list group in line with the setting and the mesh, or empties it. */
@@ -497,6 +529,7 @@ public class SAMessageManager implements CotListener {
         // A no-op unless the subdomain changed, in which case the old domain's occupants leave first.
         injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue(), directMessages,
             SAMessageProperties.MESH_NICKNAME_SUFFIX.getValue());
+        if (contactFeed != null) contactFeed.settingsChanged();
         startRosterSharing();
         contacts.setGraceSeconds(SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue());
         configureKnownContacts();

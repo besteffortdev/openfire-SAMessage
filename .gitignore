@@ -14,3 +14,7 @@ target/
 # sanitizes — least of all in the mirror that repo produces.
 .github-sync/
 *.pcapng
+
+# The TAK Server distribution and lab captures kept beside the repo for testing: licensed
+# third-party software, far too big for git, and not part of this plugin.
+takserver/
