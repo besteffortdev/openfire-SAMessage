@@ -407,6 +407,21 @@ settings page (`plugin.samessage.takServers`). Nothing a TAK Server sends is bri
 stay out of rosters and rooms and never appear twice. Its beacons are read for one purpose only:
 learning the operators users may [send as](#sending-as-a-relayed-operator).
 
+If the TAK Server also has an input listening to the mesh multicast, add a firewall rule **on the
+TAK Server's host** that drops the multicast the Openfire server sends. The bridge re-sends CoT the
+TAK Server already sent (copies of the beacons it relays, carrying the bridge's reply address, and
+messages sent as its operators), and the TAK Server would take them back in as new traffic. A TAK
+Server input cannot ignore one sender by itself, so the filtering has to happen in the firewall.
+With the default groups and the Openfire server at `192.0.2.10`:
+
+```sh
+iptables -I INPUT -s 192.0.2.10 -d 239.2.3.1 -p udp --dport 6969 -j DROP
+iptables -I INPUT -s 192.0.2.10 -d 224.10.10.1 -p udp --dport 17012 -j DROP
+```
+
+Once a TAK Server is listed, the settings page shows this advice under the field, with the
+Openfire server's own address and groups filled in.
+
 Any other sender to keep out goes in **Ignore CoT from** (`plugin.samessage.ignoredSources`); its
 traffic is dropped entirely.
 

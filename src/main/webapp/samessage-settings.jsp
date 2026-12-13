@@ -511,6 +511,27 @@
                             <%= tak.framesIgnored() %> message(s) received since the plugin started, none bridged.
                         <% } %>
                     </span>
+                    <% if (!tak.entries().isEmpty()) {
+                           // The listener advertises "address:port:tcp"; only the address is wanted here.
+                           String bridgeEndpoint = manager.unicastStats().endpoint();
+                           String bridgeAddress = bridgeEndpoint == null ? null
+                               : bridgeEndpoint.substring(0, bridgeEndpoint.lastIndexOf(':', bridgeEndpoint.lastIndexOf(':') - 1));
+                           String fromBridge = bridgeAddress == null ? "&lt;this server's mesh address&gt;"
+                               : StringUtils.escapeHTMLTags(bridgeAddress);
+                           String saGroup = StringUtils.escapeHTMLTags(SAMessageProperties.SA_GROUP.getValue());
+                           String chatGroup = StringUtils.escapeHTMLTags(SAMessageProperties.CHAT_GROUP.getValue()); %>
+                        <div style="margin-top:0.5em; padding:0.4em 0.6em; border-left:3px solid #c80; background:#fff8e6">
+                            <b>If a TAK Server listed here also has an input listening to the mesh multicast,</b>
+                            add a firewall rule <b>on the TAK Server's host</b> that drops the multicast this
+                            Openfire server (<%= fromBridge %>) sends. The bridge re-sends CoT the TAK Server
+                            already sent (copies of the beacons it relays, and messages sent as its operators),
+                            and the TAK Server would take them back in as new traffic. A TAK Server input cannot
+                            ignore one sender by itself, so the filtering has to happen in the firewall. With
+                            iptables, for example:
+                            <pre style="margin:0.4em 0 0">iptables -I INPUT -s <%= fromBridge %> -d <%= saGroup %> -p udp --dport <%= SAMessageProperties.SA_PORT.getValue() %> -j DROP
+iptables -I INPUT -s <%= fromBridge %> -d <%= chatGroup %> -p udp --dport <%= SAMessageProperties.CHAT_PORT.getValue() %> -j DROP</pre>
+                        </div>
+                    <% } %>
                     <% if (!tak.rejected().isEmpty()) { %>
                         <br><span style="color:#a00">
                             Not an IP address or subnet, so not applied:

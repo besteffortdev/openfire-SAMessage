@@ -268,7 +268,12 @@
     A TAK Server relaying its users onto the mesh sends everything from its own address. Put that
     address in <em>TAK Servers</em> on the <em>ATAK Bridge</em> settings page: nothing it sends is
     bridged, so its users never appear twice, and its beacons are read only to name the operators
-    below. Any other sender to keep out goes in <em>Ignore CoT from</em>, which drops everything:
+    below. If the TAK Server also has an input listening to the mesh multicast, add a
+    firewall rule on the TAK Server's host that drops the multicast the Openfire server sends: the
+    bridge re-sends CoT the TAK Server already sent, such as copies of the beacons it relays, which
+    the server would take back in. A TAK Server input cannot ignore one sender by itself. The
+    settings page shows example rules with this server's address filled in. Any other sender to keep
+    out goes in <em>Ignore CoT from</em>, which drops everything:
     beacons, chat, receipts and protocol announcements. Entries are IP addresses or subnets
     (<code>192.0.2.15, 192.0.2.0/24, fd00::/8</code>), never host names. On save, contacts already
     heard from those addresses are removed and forgotten at once. Both filter by sender address, so
