@@ -162,6 +162,7 @@ public class SAMessageManager implements CotListener {
 
         Consumer<Packet> router = packet -> XMPPServer.getInstance().getPacketRouter().route(packet);
         retryQueue = new MeshRetryQueue(egress::retransmit, router, System::currentTimeMillis);
+        retryQueue.setSenderRefresher(egress::refreshSender);
         readTracker = new XmppReadTracker(egress::transmitReceipt, router, System::currentTimeMillis);
         configureDelivery();
         held = new HeldMessages(router, System::currentTimeMillis);

@@ -216,6 +216,23 @@ public class GeoChatEgress {
     }
 
     /**
+     * Puts a one-to-one message under its writer's current mesh identity, if that changed since it was
+     * first sent: typically a TAK Server has since relayed the writer's operator. The message id is
+     * kept, so the recipient's receipts still match it.
+     */
+    public void refreshSender(GeoChatMessage message, JID writer) {
+        if (message == null || writer == null) return;
+        Sender now = senderFor(writer, callsignFor(writer));
+        if (now.uid().equals(message.senderUid)) return;
+        Log.info("message {} to {} goes again as {}, the identity {} has on the mesh now",
+            LogSafe.text(message.messageId), LogSafe.text(message.chatroom), LogSafe.text(now.callsign()),
+            writer.asBareJID());
+        message.senderUid = now.uid();
+        message.senderCallsign = now.callsign();
+        message.source = remarksSourcePrefix + "." + now.uid();
+    }
+
+    /**
      * Sends a message again exactly as first sent, so a client that already has it sees the same
      * event. Retransmits yield to the rate limit rather than displace new messages.
      */

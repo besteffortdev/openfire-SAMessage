@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -101,6 +102,28 @@ class RelayedSenderTest {
         assertEquals(HUGO_UID, sent.senderUid);
         assertEquals("HUGO", sent.senderCallsign);
         assertEquals("on my way", sent.text);
+    }
+
+    @Test
+    @DisplayName("a message written before HUGO was relayed goes again as HUGO, under the same message id")
+    void retransmitFollowsTheRelayedIdentity() throws Exception {
+        GeoChatMessage first = egress.sendDirectMessage(HUGO, "S-1-5-21-500", "BLAZER", "on my way");
+        assertNotEquals(HUGO_UID, first.senderUid, "nobody relayed HUGO yet: their own synthetic UID");
+        String id = first.messageId;
+
+        takServerRelaysHugo();
+        egress.refreshSender(first, HUGO);
+        assertTrue(egress.retransmit(first));
+
+        GeoChatMessage again = lastChat();
+        assertEquals(HUGO_UID, again.senderUid);
+        assertEquals("HUGO", again.senderCallsign);
+        assertEquals(id, again.messageId, "so WinTAK's receipts still match");
+        assertEquals(HUGO, egress.relayedUserFor(HUGO_UID), "and WinTAK's reply reaches the user");
+
+        String before = first.senderUid;
+        egress.refreshSender(first, HUGO);
+        assertEquals(before, first.senderUid, "nothing changes when the identity is current");
     }
 
     @Test

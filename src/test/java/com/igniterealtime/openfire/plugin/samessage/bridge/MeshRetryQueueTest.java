@@ -72,6 +72,39 @@ class MeshRetryQueueTest {
     class Retransmitting {
 
         @Test
+        @DisplayName("a one-to-one message is brought up to its writer's identity before each retransmit, until a receipt")
+        void sendersAreRefreshedUntilAcknowledged() {
+            List<JID> asked = new ArrayList<>();
+            queue.setSenderRefresher((m, user) -> {
+                asked.add(user);
+                m.senderUid = "ANDROID-relayed";
+            });
+            queue.trackDirect(message("A1"), origin(true, true), "S-1-5-21-500");
+            advance(20);
+            assertEquals(List.of(USER), asked);
+            assertEquals("ANDROID-relayed", transmitted.get(0).senderUid, "refreshed before it left");
+
+            queue.onReceipt(receipt(GeoChatReceipt.Kind.DELIVERED, "A1"));
+            now += MeshRetryQueue.MAX_INTERVAL_MILLIS;
+            queue.tick();
+            assertEquals(2, transmitted.size(), "still retried until read");
+            assertEquals(1, asked.size(), "but no longer refreshed: the recipient has it under that sender");
+        }
+
+        @Test
+        @DisplayName("a room message, or one without a recipient, is never refreshed")
+        void roomMessagesAreNotRefreshed() {
+            List<JID> asked = new ArrayList<>();
+            queue.setSenderRefresher((m, user) -> asked.add(user));
+            queue.configure(true, true, true, 20, 1800);
+            queue.trackRoom(message("R1"));
+            queue.trackDirect(message("A1"), origin(true, true));
+            advance(20);
+            assertEquals(2, transmitted.size());
+            assertTrue(asked.isEmpty());
+        }
+
+        @Test
         @DisplayName("nothing is resent before the first interval")
         void waitsForTheInterval() {
             queue.trackDirect(message("A1"), origin(true, true));
