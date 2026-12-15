@@ -645,6 +645,16 @@ public class SAMessageManager implements CotListener {
         return egress == null ? null : egress.relayedUserFor(uid);
     }
 
+    /**
+     * Deletes one operator learned from a TAK Server and stops re-sending their beacon; false if no
+     * operator had this UID. The operator is learned again at their next relayed beacon.
+     */
+    public boolean forgetRelayedIdentity(String uid) {
+        boolean known = relayed.forget(uid) != null;
+        boolean copying = contactBeacon != null && contactBeacon.stopCopying(uid);
+        return known || copying;
+    }
+
     /** Whether the mesh reaches this relayed operator through the bridge right now. */
     public boolean relayedThroughBridge(String uid) {
         return contactBeacon != null && contactBeacon.isCopying(uid);

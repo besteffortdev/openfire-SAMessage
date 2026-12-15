@@ -194,6 +194,19 @@ public class MeshContactBeacon {
         return uid != null && relayedActive.containsKey(uid);
     }
 
+    /**
+     * Stops re-sending this relayed operator's beacons, when the operator is deleted from the admin
+     * console; the TAK Server's own beacons then stand. No "gone" beacon is sent, which would take the
+     * operator off the map.
+     *
+     * @return true if their beacons were being re-sent
+     */
+    public boolean stopCopying(String uid) {
+        if (uid == null) return false;
+        lastCopied.remove(uid);
+        return relayedActive.remove(uid) != null;
+    }
+
     /** Sends a relayed beacon with only the reply address changed, and our marker added; true if it left. */
     boolean copy(CotEvent original) {
         String endpoint = endpoint();

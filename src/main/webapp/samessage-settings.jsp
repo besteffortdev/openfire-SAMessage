@@ -47,6 +47,7 @@
     boolean save = ParamUtils.getBooleanParameter(request, "save");
     boolean forget = ParamUtils.getBooleanParameter(request, "forget");
     boolean forgetAll = ParamUtils.getBooleanParameter(request, "forgetAll");
+    boolean forgetRelayed = ParamUtils.getBooleanParameter(request, "forgetRelayed");
 
     if (save && manager != null) {
         try {
@@ -109,6 +110,15 @@
             successMessage = "Forgot " + n + " operator(s) who were off the air. Operators on the air are kept.";
         } catch (RuntimeException e) {
             errorMessage = failure("forget the operators off the air", e);
+        }
+    } else if (forgetRelayed && manager != null) {
+        try {
+            String uid = ParamUtils.getParameter(request, "uid");
+            successMessage = manager.forgetRelayedIdentity(uid)
+                ? "Deleted the operator learned from the TAK Server. It is learned again the next time the TAK Server relays its beacon."
+                : "That operator was already gone, so nothing changed.";
+        } catch (RuntimeException e) {
+            errorMessage = failure("delete the learned operator", e);
         }
     }
 %>
@@ -324,6 +334,8 @@
         The beacons the TAK Servers below relay onto the mesh, kept 24 hours after each was last heard.
         A user whose XMPP nickname is one of these callsigns sends to the mesh as that operator, and
         while they are signed in the operator's beacons are re-sent with this bridge as reply address.
+        <i>Delete</i> forgets an operator and stops re-sending their beacon; it is learned again the next
+        time its TAK Server relays it.
     </p>
     <% if (learned.isEmpty()) { %>
     <p class="jive-description">No relayed beacon heard yet<%= manager.takServerStats().entries().isEmpty()
@@ -333,7 +345,7 @@
         <thead>
         <tr><th nowrap>Callsign</th><th nowrap>Team</th><th nowrap>Role</th><th nowrap>UID</th>
             <th nowrap>Type</th><th nowrap>Position</th><th nowrap>From</th><th nowrap>Last heard</th>
-            <th nowrap>XMPP user</th><th nowrap>Mesh reaches them through</th><th nowrap>CoT</th></tr>
+            <th nowrap>XMPP user</th><th nowrap>Mesh reaches them through</th><th nowrap>CoT</th><th></th></tr>
         </thead>
         <tbody>
         <% for (RelayedIdentities.Identity id : learned) {
@@ -359,6 +371,14 @@
                     <summary>Show</summary>
                     <pre style="white-space:pre-wrap; word-break:break-all; max-width:40em; margin:0.3em 0 0"><%= StringUtils.escapeHTMLTags(CotXml.toXml(id.beacon())) %></pre>
                 </details>
+            </td>
+            <td nowrap>
+                <form action="samessage-settings.jsp" method="post" style="margin:0">
+                    <input type="hidden" name="csrf" value="<%= csrf == null ? "" : csrf %>">
+                    <input type="hidden" name="forgetRelayed" value="true">
+                    <input type="hidden" name="uid" value="<%= StringUtils.escapeForXML(id.uid()) %>">
+                    <input type="submit" value="Delete">
+                </form>
             </td>
         </tr>
         <% } %>

@@ -18,7 +18,7 @@
         one place. Bump it in pom.xml, not here.
     -->
     <version>${project.version}</version>
-    <date>12/13/2026</date>
+    <date>12/15/2026</date>
     <!--
         The Plugins page turns this into the link on the plugin's row. It points at the public
         GitHub mirror rather than the GitLab origin: the mirror is the copy an administrator
@@ -61,6 +61,18 @@
         muc-room-samessage.jsp — which is why the url here carries no query string.
     -->
     <adminconsole>
+        <tab id="tab-server">
+            <sidebar id="sidebar-samessage" name="ATAK Bridge">
+                <item id="samessage-settings"
+                      name="Bridge Settings"
+                      url="samessage-settings.jsp"
+                      description="Mesh connection, status and bridged rooms"/>
+                <item id="samessage-defaults"
+                      name="Bridge Defaults"
+                      url="samessage-defaults.jsp"
+                      description="Bridge rooms automatically when they are created"/>
+            </sidebar>
+        </tab>
         <tab id="tab-groupchat">
             <sidebar id="sidebar-groupchat-administration">
                 <item id="muc-room-summary">
@@ -71,17 +83,6 @@
                               description="Bridge this room to an ATAK conversation on the mesh"/>
                     </sidebar>
                 </item>
-            </sidebar>
-
-            <sidebar id="sidebar-groupchat-settings">
-                <item id="samessage-settings"
-                      name="ATAK Bridge"
-                      url="samessage-settings.jsp"
-                      description="Mesh connection, status and bridged rooms"/>
-                <item id="samessage-defaults"
-                      name="ATAK Bridge Defaults"
-                      url="samessage-defaults.jsp"
-                      description="Bridge rooms automatically when they are created"/>
             </sidebar>
         </tab>
     </adminconsole>

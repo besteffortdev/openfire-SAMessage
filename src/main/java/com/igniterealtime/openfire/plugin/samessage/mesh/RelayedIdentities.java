@@ -116,6 +116,19 @@ public class RelayedIdentities {
         byUid.clear();
     }
 
+    /**
+     * Forgets one identity, from the admin console. It is learned again the next time a TAK Server
+     * relays its beacon.
+     *
+     * @return the identity forgotten, or null if none had this UID
+     */
+    public Identity forget(String uid) {
+        if (uid == null) return null;
+        Identity gone = byUid.remove(uid);
+        if (gone != null) Log.info("forgot the relayed identity {}", gone);
+        return gone;
+    }
+
     /** Every identity still usable, most recently heard first, for the admin console. */
     public List<Identity> all() {
         expire(clock.getAsLong());

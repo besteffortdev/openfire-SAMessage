@@ -106,7 +106,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 
 ```bash
 mvn package             # → target/samessage.jar (the Openfire plugin archive, ~180 KB)
-mvn test                # 336 tests, no server required
+mvn test                # 338 tests, no server required
 mvn -o clean package    # must also pass: offline builds are a supported path
 ```
 
@@ -141,14 +141,14 @@ interface on the mesh should ever join the multicast groups.
 
 ## Quick start
 
-1. **Deploy** the plugin and open **Group Chat → ATAK Bridge**.
+1. **Deploy** the plugin and open **Server → ATAK Bridge → Bridge Settings**.
 2. **Switch it on**: tick *Run the bridge on this server*, set the network interface, save. The
    status panel should say "Listening on the mesh", and mesh contacts should start appearing within
    a beacon interval.
 3. **Bind a room**: **Group Chat → Room Summary → (pick a room) → ATAK Bridge**. Choose the ATAK
    conversation — `All Chat Rooms` for the broadcast everyone sees, or a team name for that team's
    chat. The field offers the teams currently seen on the mesh.
-4. *Optional* — **Group Chat → ATAK Bridge Defaults**: naming rules like `cyan-*=Cyan` bridge rooms
+4. *Optional* — **Server → ATAK Bridge → Bridge Defaults**: naming rules like `cyan-*=Cyan` bridge rooms
    automatically as they are created.
 5. *Optional* — turn on [contact lists](#mesh-operators-in-contact-lists) and
    [one-to-one chat](#one-to-one-chat-with-operators). Both ship off, and one-to-one chat needs a
@@ -163,8 +163,8 @@ the same material written for an administrator rather than a maintainer.
 
 | Page | Where | What it does |
 |---|---|---|
-| **ATAK Bridge** | Group Chat → *Settings* | Master switch, interface, multicast groups and ports, wire-format and rate settings, how operators are named in XMPP and whether TAK clients may look them up, contact-list and one-to-one switches. Live status: bridge state, per-channel received/undecodable/sent/errors, ingress and egress drop reasons with the reason for each, negotiated TAK version and peer count, contacts on the mesh with each one's address, and the operators learned from TAK Servers with their CoT. The status sections refresh every 5 seconds without touching the settings form. |
-| **ATAK Bridge Defaults** | Group Chat → *Settings* | Glob rules mapping room names to ATAK conversations, applied at room creation. First match wins. |
+| **ATAK Bridge** | Server → *ATAK Bridge* → *Bridge Settings* | Master switch, interface, multicast groups and ports, wire-format and rate settings, how operators are named in XMPP and whether TAK clients may look them up, contact-list and one-to-one switches. Live status: bridge state, per-channel received/undecodable/sent/errors, ingress and egress drop reasons with the reason for each, negotiated TAK version and peer count, contacts on the mesh with each one's address, and the operators learned from TAK Servers with their CoT. The status sections refresh every 5 seconds without touching the settings form. |
+| **ATAK Bridge Defaults** | Server → *ATAK Bridge* → *Bridge Defaults* | Glob rules mapping room names to ATAK conversations, applied at room creation. First match wins. |
 | **ATAK Bridge** *(per room)* | Group Chat → Room Summary → a room | Bind this room: enable, ATAK conversation, message flow (both ways / in only / out only), whether mesh contacts appear in the occupant list, and a per-room outbound limit. Also unbinds. |
 
 All three pages are CSRF-protected through the plugin descriptor's `<csrfProtectionEnabled>`.
@@ -515,7 +515,8 @@ TAKconvo), or failing that their vCard `NICKNAME`:
   after the last relayed beacon, at most 1,000; if two devices share a callsign, the one heard last
   wins. The settings page lists the operators heard under *Operators learned from TAK Servers*: the
   beacon's CoT, the TAK Server it came from, the XMPP user it matches and whether the mesh reaches
-  them through the bridge.
+  them through the bridge. *Delete* forgets one and stops re-sending its beacon; it is learned again
+  the next time its TAK Server relays it.
 
 ---
 
@@ -810,7 +811,7 @@ src/main/resources/
   samessage_i18n.properties              property descriptions (PropertyBundleTest enforces them)
 src/main/database/                       schema scripts Openfire runs when it first loads the plugin
 src/main/webapp/                         three admin console JSPs
-src/test/java/                           336 tests, no server required
+src/test/java/                           338 tests, no server required
 docs/
   java-code-standards.md                 the standard this repo is reviewed against
   design-notes.md                        why the code is the way it is

@@ -105,6 +105,23 @@ class RelayedIdentitiesTest {
     }
 
     @Test
+    @DisplayName("an identity deleted by hand is forgotten until its next relayed beacon")
+    void forgetsByHand() {
+        identities.observe(beacon("ANDROID-1", "HUGO"), TAK_SERVER);
+        identities.observe(beacon("ANDROID-2", "KILO"), TAK_SERVER);
+
+        assertEquals("HUGO", identities.forget("ANDROID-1").callsign());
+        assertNull(identities.find("HUGO"));
+        assertNull(identities.byUid("ANDROID-1"));
+        assertEquals(1, identities.all().size());
+        assertNull(identities.forget("ANDROID-1"), "already gone");
+        assertNull(identities.forget(null));
+
+        identities.observe(beacon("ANDROID-1", "HUGO"), TAK_SERVER);
+        assertEquals("ANDROID-1", identities.find("HUGO").uid());
+    }
+
+    @Test
     @DisplayName("the table is bounded; past the cap newcomers are not learned, known ones still are")
     void bounded() {
         for (int i = 0; i < RelayedIdentities.MAX_IDENTITIES; i++) {

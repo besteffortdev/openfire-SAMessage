@@ -284,7 +284,8 @@
 
 <p>
     A TAK Server relaying its users onto the mesh sends everything from its own address. Put that
-    address in <em>TAK Servers</em> on the <em>ATAK Bridge</em> settings page: nothing it sends is
+    address in <em>TAK Servers</em> on the <em>ATAK Bridge</em> settings page (<em>Server &rarr;
+    ATAK Bridge &rarr; Bridge Settings</em>): nothing it sends is
     bridged, so its users never appear twice, and its beacons are read only to name the operators
     below. If the TAK Server also has an input listening to the mesh multicast, add a
     firewall rule on the TAK Server's host that drops the multicast the Openfire server sends: the
@@ -304,7 +305,8 @@
     relays sends to the mesh as that operator, so the mesh sees one HUGO rather than two, and is not
     announced as a contact of their own. While the user is signed in or conversing, the operator's
     relayed beacons are re-sent with the bridge as their reply address, so messages from the mesh,
-    first or in reply, reach the user over XMPP.
+    first or in reply, reach the user over XMPP. The operators learned are listed on the settings
+    page, where <em>Delete</em> forgets one until its TAK Server relays its beacon again.
 </p>
 
 <h2>Configuring from a file</h2>

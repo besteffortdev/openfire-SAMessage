@@ -224,6 +224,21 @@ class RelayedSenderTest {
     }
 
     @Test
+    @DisplayName("deleting the operator stops the copies, and no gone beacon takes HUGO off the map")
+    void stopCopying() throws Exception {
+        takServerRelaysHugo();
+        SwitchedOnBeacon beacon = new SwitchedOnBeacon();
+        beacon.markActive(HUGO);
+        assertTrue(beacon.isCopying(HUGO_UID));
+
+        assertTrue(beacon.stopCopying(HUGO_UID));
+        assertFalse(beacon.isCopying(HUGO_UID));
+        assertEquals(1, transport.sa.size(), "nothing is sent on deletion");
+        assertFalse(beacon.stopCopying(HUGO_UID), "already stopped");
+        assertFalse(beacon.stopCopying(null));
+    }
+
+    @Test
     @DisplayName("without a conversation or the user online, relayed beacons are left alone")
     void noConversationNoCopy() {
         CotEvent event = takServerRelaysHugo();
