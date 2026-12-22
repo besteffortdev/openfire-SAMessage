@@ -37,6 +37,7 @@ public class MeshContactRegistry {
     public interface Listener {
         void onContactAppeared(MeshContact contact);
 
+        /** The callsign, team or role changed, or a team or role became known; the previous team may be null. */
         void onContactUpdated(MeshContact contact, String previousCallsign, String previousTeam);
 
         void onContactExpired(MeshContact contact);
@@ -131,7 +132,7 @@ public class MeshContactRegistry {
      */
     private MeshContact upsert(String uid, String heardVia, Consumer<MeshContact> update) {
         boolean[] created = {false};
-        String[] previous = new String[2];
+        String[] previous = new String[3];
 
         MeshContact contact = contacts.compute(uid, (key, existing) -> {
             MeshContact target = existing;
@@ -142,6 +143,7 @@ public class MeshContactRegistry {
             } else {
                 previous[0] = target.callsign;
                 previous[1] = target.team;
+                previous[2] = target.role;
             }
             update.accept(target);
             return target;
@@ -152,8 +154,10 @@ public class MeshContactRegistry {
         } else if (created[0]) {
             Log.debug("mesh contact appeared via {}: {}", heardVia, contact);
             notifyListeners("appearance", contact, l -> l.onContactAppeared(contact));
-        } else if (changed(previous[0], contact.callsign) || changed(previous[1], contact.team)) {
-            // A rename or a re-tasking, which the room rosters have to follow.
+        } else if (changed(previous[0], contact.callsign) || changed(previous[1], contact.team)
+            || changed(previous[2], contact.role)) {
+            // A rename or a re-tasking, which the room rosters have to follow. Also the first beacon of
+            // someone heard only through chat, which brings the team and role.
             Log.debug("mesh contact updated: {} (was {}/{})", contact, LogSafe.text(previous[0]),
                 LogSafe.text(previous[1]));
             notifyListeners("update", contact, l -> l.onContactUpdated(contact, previous[0], previous[1]));
@@ -249,7 +253,7 @@ public class MeshContactRegistry {
     }
 
     private static boolean changed(String before, String after) {
-        return before != null && after != null && !before.equals(after);
+        return after != null && !after.equals(before);
     }
 
     private static String attr(CotEvent event, String element, String attribute) {

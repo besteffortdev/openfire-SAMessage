@@ -106,7 +106,7 @@ Openfire host's network interfaces and speaks Cursor-on-Target on the wire.
 
 ```bash
 mvn package             # → target/samessage.jar (the Openfire plugin archive, ~180 KB)
-mvn test                # 341 tests, no server required
+mvn test                # 357 tests, no server required
 mvn -o clean package    # must also pass: offline builds are a supported path
 ```
 
@@ -361,11 +361,13 @@ itself off until switched on.
 - **Retransmits wait for an operator who goes off the air.** Nothing is sent to them meanwhile, the
   time away does not count against the window, and what they have not acknowledged goes again as
   soon as their beacon is back.
-- **Retransmits follow the writer's current identity.** A message written before a TAK Server
-  relayed the writer's operator (see [Sending as a relayed operator](#sending-as-a-relayed-operator)) went out under
-  the writer's own UID, which the mesh may never have seen. Once the operator is known, the next
-  retransmit goes as them, with the same `messageId`. This stops at the first receipt, after which
-  the operator has the message and a new sender would show it again in another conversation.
+- **Retransmits follow the writer to their relayed operator.** A message written before a TAK Server
+  relayed the writer's operator (see [Sending as a relayed operator](#sending-as-a-relayed-operator))
+  went out under the writer's own UID, which the mesh may never have seen. Once the operator is
+  known, the bridge claims the operator's beacon, so replies come back to it, and the next retransmit
+  goes as them, with the same `messageId`. This happens only before the first receipt and only in
+  that direction: a message sent as the operator is never repeated under another sender, even if the
+  operator is deleted meanwhile, because the recipient could see it twice.
 - Pending retransmits and receipts are held in memory, so a plugin reload forgets them; saving the
   settings does not. Messages held for an operator off the air are stored, and survive both.
 
@@ -792,6 +794,7 @@ src/main/java/.../samessage/
   cot/                                   CoT model, XML codec, protobuf codec, framing, GeoChat
     TakFrame                             mesh / stream / XML framing, both transports
     ProtoWire, TakProtobuf               protobuf without protobuf-java
+    XmlText                              replaces characters XML 1.0 cannot carry
   net/
     MulticastTransport                   join / send, one socket per group
     UnicastCotServer                     TCP 4242, where operators' replies arrive
@@ -816,7 +819,7 @@ src/main/resources/
   samessage_i18n.properties              property descriptions (PropertyBundleTest enforces them)
 src/main/database/                       schema scripts Openfire runs when it first loads the plugin
 src/main/webapp/                         three admin console JSPs
-src/test/java/                           341 tests, no server required
+src/test/java/                           357 tests, no server required
 docs/
   java-code-standards.md                 the standard this repo is reviewed against
   design-notes.md                        why the code is the way it is

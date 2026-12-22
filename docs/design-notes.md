@@ -381,6 +381,16 @@ remembered before transmitting, because with loopback or a repeater the echo can
 - **The resource decides first.** The node follows the callsign, so a rename invalidated every
   address a client held; the resource is a hash of the UID and stable. Matching by resource first
   makes an old full address still reach its operator; only a hash collision falls back to the node.
+- **State is read when a change is recorded (0.5.3), not taken from the event.** Beacons and expiry
+  run on different threads, so an expiry delivered late could mark an operator who had just come back
+  as gone. Under the feed's lock, whichever event is recorded last sees the final state.
+- **Off does not mean lost (0.5.3).** While the feed is off, subscribers stay and their changes stay
+  owed; switching it on sends them. A change no event reports, such as loading the stored operators,
+  sends the complete list.
+- **Mesh text is made safe for XML 1.0 where it is decoded (0.5.3).** Protobuf strings and XML 1.1
+  can hold control characters no XML 1.0 stanza may carry, even escaped; one in a callsign made a
+  client's parser drop its connection. `XmlText` replaces them with U+FFFD in both decoders, and the
+  feed cleans again because operators stored by an earlier version may hold them.
 - **The suffix moved to its own section.** It names operators wherever Openfire shows them, which
   is independent of contact-list sharing; the settings page now says so by grouping it with the
   addresses and the feed.

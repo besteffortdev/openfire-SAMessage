@@ -121,9 +121,56 @@ class RelayedSenderTest {
         assertEquals(id, again.messageId, "so WinTAK's receipts still match");
         assertEquals(HUGO, egress.relayedUserFor(HUGO_UID), "and WinTAK's reply reaches the user");
 
-        String before = first.senderUid;
-        egress.refreshSender(first, HUGO);
-        assertEquals(before, first.senderUid, "nothing changes when the identity is current");
+        assertFalse(egress.refreshSender(first, HUGO), "nothing changes when the identity is current");
+    }
+
+    @Test
+    @DisplayName("a message already sent as HUGO never goes again as somebody else")
+    void retransmitNeverLeavesTheRelayedIdentity() throws Exception {
+        takServerRelaysHugo();
+        GeoChatMessage sent = egress.sendDirectMessage(HUGO, "S-1-5-21-500", "BLAZER", "on my way");
+        assertEquals(HUGO_UID, sent.senderUid);
+
+        relayed.forget(HUGO_UID);
+        assertFalse(egress.refreshSender(sent, HUGO));
+        assertEquals(HUGO_UID, sent.senderUid);
+        assertEquals("HUGO", sent.senderCallsign);
+    }
+
+    @Test
+    @DisplayName("a retransmit that becomes HUGO's claims his beacon first, though he is signed out, so the reply comes here")
+    void refreshedRetransmitClaimsTheBeacon() throws Exception {
+        SwitchedOnBeacon beacon = new SwitchedOnBeacon(false);
+        DirectMessageBridge bridge = new DirectMessageBridge(new MeshContactRegistry(), egress, null, null, beacon);
+        bridge.setFirstMessageDelay(null, 2000);
+        GeoChatMessage first = egress.sendDirectMessage(HUGO, "S-1-5-21-500", "BLAZER", "on my way");
+        assertFalse(bridge.refreshSender(first, HUGO), "nobody relayed him yet");
+        assertTrue(transport.sa.isEmpty());
+
+        takServerRelaysHugo();
+        assertTrue(bridge.refreshSender(first, HUGO), "the message waits for the beacon to settle");
+        assertEquals(HUGO_UID, lastBeacon().uid);
+        assertEquals(BRIDGE, lastBeacon().detailChild("contact").attributeValue("endpoint"));
+        assertFalse(bridge.refreshSender(first, HUGO), "and goes the next time");
+        assertEquals(1, transport.sa.size());
+    }
+
+    @Test
+    @DisplayName("deleting a relayed operator also unlinks the user who sent as them")
+    void deletionUnlinksTheUser() {
+        egress.setOnlineUsers(() -> List.of(HUGO));
+        takServerRelaysHugo();
+        assertEquals(HUGO, egress.onlineUserFor(HUGO_UID));
+
+        // He signs out, so nothing claims the operator when a TAK Server relays them again.
+        egress.setOnlineUsers(List::of);
+        relayed.forget(HUGO_UID);
+        egress.forgetRelayed(HUGO_UID);
+        assertNull(egress.relayedUserFor(HUGO_UID));
+
+        takServerRelaysHugo();
+        assertNull(egress.onlineUserFor(HUGO_UID));
+        assertNull(egress.relayedUserFor(HUGO_UID));
     }
 
     @Test

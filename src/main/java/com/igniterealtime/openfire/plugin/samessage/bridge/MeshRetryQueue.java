@@ -15,7 +15,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -41,6 +40,16 @@ public class MeshRetryQueue {
     /** Retransmits a message exactly as first sent; false if it did not leave. */
     public interface Transmitter {
         boolean retransmit(GeoChatMessage message);
+    }
+
+    /** Brings a one-to-one message's sender up to date before it is retransmitted. */
+    public interface SenderRefresher {
+        /**
+         * @param writer the XMPP user who wrote the message
+         * @return true if the new sender was only now beaconed, so the message should wait a tick for
+         *         the mesh to know them
+         */
+        boolean refresh(GeoChatMessage message, JID writer);
     }
 
     /** Who sent a message from XMPP, and which acknowledgements their client asked for. */
@@ -94,11 +103,8 @@ public class MeshRetryQueue {
     private volatile long intervalMillis = 20_000L;
     private volatile long windowMillis = 1_800_000L;
 
-    /**
-     * Brings a one-to-one message's sender up to date before it goes again, given the XMPP user who
-     * wrote it. Set by the manager; a no-op by default.
-     */
-    private volatile BiConsumer<GeoChatMessage, JID> senderRefresher = (message, user) -> { };
+    /** Set by the manager; leaves every message as first sent by default. */
+    private volatile SenderRefresher senderRefresher = (message, writer) -> false;
 
     /** Whether a one-to-one recipient is on the air; retransmits to one who is not wait for them. */
     private volatile Predicate<String> onAir = uid -> true;
@@ -127,14 +133,14 @@ public class MeshRetryQueue {
     }
 
     /**
-     * Lets a retransmit follow its writer's current mesh identity. A message written before a TAK
+     * Lets a retransmit follow its writer to their relayed operator. A message written before a TAK
      * Server relayed the writer's operator went out under their own UID, which the mesh may never have
      * seen; once the operator is known, the next retransmit goes as them, with the same message id, so
      * receipts still match. Only until the first receipt: after that the recipient has the message,
      * and a new sender would show it a second time in another conversation.
      */
-    public void setSenderRefresher(BiConsumer<GeoChatMessage, JID> refresher) {
-        this.senderRefresher = refresher == null ? (message, user) -> { } : refresher;
+    public void setSenderRefresher(SenderRefresher refresher) {
+        this.senderRefresher = refresher == null ? (message, writer) -> false : refresher;
     }
 
     /**
@@ -257,7 +263,8 @@ public class MeshRetryQueue {
     public void tick() {
         long now = clock.getAsLong();
         for (Pending p : due(now)) {
-            refreshSender(p);
+            // Left due, so it goes at the next tick.
+            if (refreshSender(p)) continue;
             boolean sent = transmitter.retransmit(p.message);
             synchronized (this) {
                 if (!pending.containsKey(p.message.messageId)) continue;    // a receipt arrived meanwhile
@@ -273,18 +280,19 @@ public class MeshRetryQueue {
         }
     }
 
-    /** A one-to-one message nobody has acknowledged goes under its writer's current identity. */
-    private void refreshSender(Pending p) {
+    /** Brings the sender of an unacknowledged one-to-one message up to date; true if it should wait. */
+    private boolean refreshSender(Pending p) {
         boolean unacknowledged;
         synchronized (this) {
             unacknowledged = !p.delivered;
         }
-        if (!unacknowledged || p.recipientUid == null || p.origin == null || p.origin.user() == null) return;
+        if (!unacknowledged || p.recipientUid == null || p.origin == null || p.origin.user() == null) return false;
         try {
-            senderRefresher.accept(p.message, p.origin.user());
+            return senderRefresher.refresh(p.message, p.origin.user());
         } catch (RuntimeException e) {
             // The retransmit goes as first sent: no worse than before.
             Log.warn("could not bring the sender of message {} up to date", LogSafe.text(p.message.messageId), e);
+            return false;
         }
     }
 

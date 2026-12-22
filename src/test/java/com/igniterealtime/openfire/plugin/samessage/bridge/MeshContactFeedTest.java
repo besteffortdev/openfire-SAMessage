@@ -1,8 +1,10 @@
 package com.igniterealtime.openfire.plugin.samessage.bridge;
 
+import com.igniterealtime.openfire.plugin.samessage.cot.CotEvent;
 import com.igniterealtime.openfire.plugin.samessage.mesh.KnownContacts;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContactRegistry;
+import org.dom4j.DocumentHelper;
 import org.dom4j.Element;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -39,9 +41,42 @@ class MeshContactFeedTest {
 
     MeshContactFeedTest() {
         known.configure(true, 0);
+        // As MeshPresenceBridge does, and ahead of the feed as in the manager.
+        registry.addListener(new MeshContactRegistry.Listener() {
+            @Override
+            public void onContactAppeared(MeshContact contact) {
+                known.remember(contact);
+            }
+
+            @Override
+            public void onContactUpdated(MeshContact contact, String previousCallsign, String previousTeam) {
+                known.remember(contact);
+            }
+
+            @Override
+            public void onContactExpired(MeshContact contact) {
+            }
+        });
         registry.addListener(feed);
         known.addListener(feed);
         feed.settingsChanged();
+    }
+
+    /** Lets an operator's beacon go stale. */
+    private void expire(String uid) {
+        registry.get(uid).expiresAt = 0;
+        registry.sweep();
+    }
+
+    private static CotEvent beacon(String uid, String callsign, String team, String role) {
+        CotEvent event = new CotEvent();
+        event.type = "a-f-G-U-C";
+        event.uid = uid;
+        Element detail = DocumentHelper.createElement("detail");
+        detail.addElement("contact").addAttribute("callsign", callsign);
+        detail.addElement("__group").addAttribute("name", team).addAttribute("role", role);
+        event.detail = detail;
+        return event;
     }
 
     private static MeshComponent component(String domain) {
@@ -189,12 +224,10 @@ class MeshContactFeedTest {
         assertEquals(MeshComponent.resourceFor("S-1-VIPER"), renamed.attributeValue("resource"));
         assertEquals("COBRA-mesh", renamed.attributeValue("name"));
 
-        MeshContact cobra = registry.get("S-1-VIPER");
-        feed.onContactExpired(cobra);
+        expire("S-1-VIPER");
         assertEquals("off-air", pushed(2).attributeValue("status"));
 
-        known.configure(false, 0);
-        feed.onContactExpired(cobra);
+        known.forget("S-1-VIPER", uid -> false);
         Element removed = pushed(3);
         assertEquals("removed", removed.attributeValue("status"));
         assertNull(removed.attributeValue("callsign"));
@@ -208,8 +241,8 @@ class MeshContactFeedTest {
         long seen = ver(feed.handle(get(ALICE)).getChildElement());
 
         registry.touch("S-1-ANVIL", "ANVIL");
-        known.configure(false, 0);
-        feed.onContactExpired(registry.get("S-1-VIPER"));
+        known.disable(uid -> true);
+        expire("S-1-VIPER");
 
         Element delta = feed.handle(set(ALICE, "subscribe", Long.toString(seen))).getChildElement();
         assertEquals(seen, Long.parseLong(delta.attributeValue("since")));
@@ -316,6 +349,135 @@ class MeshContactFeedTest {
 
         known.forget("S-1-ANVIL", uid -> false);
         assertEquals("removed", pushed(0).attributeValue("status"));
+    }
+
+    @Test
+    @DisplayName("an operator who was never remembered, because the list was full, is removed, not off the air")
+    void notRememberedMeansRemoved() {
+        for (int i = 0; i < KnownContacts.MAX_KNOWN; i++) known.remember(new MeshContact("S-1-OLD" + i));
+        registry.touch("S-1-BLAZER", "BLAZER");
+        feed.handle(set(ALICE, "subscribe"));
+
+        expire("S-1-BLAZER");
+        assertEquals("removed", pushed(0).attributeValue("status"));
+    }
+
+    @Test
+    @DisplayName("an expiry reported after the operator is back on the air does not take them off it")
+    void lateExpiryIsIgnored() {
+        registry.touch("S-1-BLAZER", "BLAZER");
+        MeshContact stale = registry.get("S-1-BLAZER");
+        feed.handle(set(ALICE, "subscribe"));
+
+        feed.onContactExpired(stale);
+        assertEquals("on-air", pushed(0).attributeValue("status"));
+    }
+
+    @Test
+    @DisplayName("the team and role in the first beacon of someone heard only in chat are pushed, and a new role")
+    void teamAndRoleReachSubscribers() {
+        registry.touch("S-1-BLAZER", "BLAZER");
+        feed.handle(set(ALICE, "subscribe"));
+
+        registry.observe(beacon("S-1-BLAZER", "BLAZER", "Cyan", "Team Member"));
+        assertEquals("Cyan", pushed(0).attributeValue("team"));
+        assertEquals("Team Member", pushed(0).attributeValue("role"));
+
+        registry.observe(beacon("S-1-BLAZER", "BLAZER", "Cyan", "Medic"));
+        assertEquals("Medic", pushed(1).attributeValue("role"));
+
+        registry.observe(beacon("S-1-BLAZER", "BLAZER", "Cyan", "Medic"));
+        assertEquals(2, sent.size(), "an unchanged beacon pushes nothing");
+    }
+
+    @Test
+    @DisplayName("characters XML cannot carry are replaced, so a client's stream survives them")
+    void illegalCharactersAreReplaced() throws Exception {
+        registry.observe(beacon("S-1-\u0001", "BLA\u0000ZER", "Cy\u001Fan", "Me\uFFFFdic"));
+        Element answer = feed.handle(get(ALICE)).getChildElement();
+
+        Element read = DocumentHelper.parseText(answer.asXML()).getRootElement().elements("contact").get(0);
+        assertEquals("S-1-\uFFFD", read.attributeValue("uid"));
+        assertEquals("BLA\uFFFDZER", read.attributeValue("callsign"));
+        assertEquals("BLA\uFFFDZER-mesh", read.attributeValue("name"));
+        assertEquals("Cy\uFFFDan", read.attributeValue("team"));
+        assertEquals("Me\uFFFDdic", read.attributeValue("role"));
+    }
+
+    @Test
+    @DisplayName("what changed while the feed was off is pushed when it is switched on again")
+    void changesWhileOffAreOwed() {
+        registry.touch("S-1-BLAZER", "BLAZER");
+        long before = ver(feed.handle(set(ALICE, "subscribe")).getChildElement());
+
+        enabled = false;
+        feed.settingsChanged();
+        registry.touch("S-1-BLAZER", "COBRA");
+        assertTrue(sent.isEmpty());
+
+        enabled = true;
+        feed.settingsChanged();
+        assertEquals(before, Long.parseLong(push(0).attributeValue("since")));
+        assertEquals("COBRA", pushed(0).attributeValue("callsign"));
+        feed.settingsChanged();
+        assertEquals(1, sent.size(), "once");
+    }
+
+    @Test
+    @DisplayName("a suffix changed while the feed was off sends the complete list when it is on again")
+    void suffixChangeWhileOffIsOwed() {
+        registry.touch("S-1-BLAZER", "BLAZER");
+        feed.handle(set(ALICE, "subscribe"));
+        enabled = false;
+        component.setNicknameSuffix("");
+        feed.settingsChanged();
+        assertTrue(sent.isEmpty());
+
+        enabled = true;
+        feed.settingsChanged();
+        assertNull(push(0).attributeValue("since"));
+        assertEquals("BLAZER", pushed(0).attributeValue("name"));
+        assertEquals(feed.version(), ver(push(0)));
+    }
+
+    @Test
+    @DisplayName("ended sessions make room when the subscriber limit is reached")
+    void endedSessionsMakeRoom() {
+        for (int i = 0; i < MeshContactFeed.MAX_SUBSCRIBERS; i++) {
+            JID client = new JID("bob", "example.org", "r" + i);
+            online.add(client);
+            feed.handle(set(client, "subscribe"));
+        }
+        assertEquals(PacketError.Condition.resource_constraint,
+            feed.handle(set(ALICE, "subscribe")).getError().getCondition());
+
+        online.remove(new JID("bob", "example.org", "r7"));
+        assertEquals(IQ.Type.result, feed.handle(set(ALICE, "subscribe")).getType());
+        assertEquals(MeshContactFeed.MAX_SUBSCRIBERS, feed.subscriberCount());
+    }
+
+    @Test
+    @DisplayName("operators loaded from storage reach clients that are already subscribed")
+    void loadedOperatorsReachSubscribers() {
+        registry.touch("S-1-BLAZER", "BLAZER");
+        long before = ver(feed.handle(set(ALICE, "subscribe")).getChildElement());
+        MeshContact stored = new MeshContact("S-1-ANVIL");
+        stored.callsign = "ANVIL";
+        known.remember(stored);
+
+        feed.resendAll();
+        assertNull(push(0).attributeValue("since"));
+        assertEquals(List.of("S-1-BLAZER", "S-1-ANVIL"), uids(push(0)));
+        assertNull(feed.handle(set(ALICE, "subscribe", Long.toString(before))).getChildElement()
+            .attributeValue("since"), "and one that was offline gets the complete list too");
+    }
+
+    @Test
+    @DisplayName("every list says what the bridge's own UIDs start with")
+    void namesTheBridgePrefix() {
+        assertEquals("OPENFIRE.", feed.handle(get(ALICE)).getChildElement().attributeValue("bridge-uid-prefix"));
+        feed.setBridgeUidPrefix("GATE");
+        assertEquals("GATE.", feed.handle(get(ALICE)).getChildElement().attributeValue("bridge-uid-prefix"));
     }
 
     @Test

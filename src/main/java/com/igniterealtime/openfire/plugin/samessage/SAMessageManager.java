@@ -162,7 +162,6 @@ public class SAMessageManager implements CotListener {
 
         Consumer<Packet> router = packet -> XMPPServer.getInstance().getPacketRouter().route(packet);
         retryQueue = new MeshRetryQueue(egress::retransmit, router, System::currentTimeMillis);
-        retryQueue.setSenderRefresher(egress::refreshSender);
         readTracker = new XmppReadTracker(egress::transmitReceipt, router, System::currentTimeMillis);
         configureDelivery();
         held = new HeldMessages(router, System::currentTimeMillis);
@@ -184,6 +183,7 @@ public class SAMessageManager implements CotListener {
         // Built before the component starts: a probe answered without it reports every contact as gone.
         directMessages = new DirectMessageBridge(contacts, egress, injector, rosterGroup, contactBeacon);
         directMessages.setDeliveryAssurance(retryQueue, readTracker);
+        retryQueue.setSenderRefresher(directMessages::refreshSender);
         directMessages.setKnownContacts(known, held);
         ingress.setDirect(directMessages);
         egress.indexUsers();
@@ -192,6 +192,7 @@ public class SAMessageManager implements CotListener {
         contactFeed = new MeshContactFeed(contacts, known, injector::component, router,
             jid -> SessionManager.getInstance().getSession(jid) != null,
             SAMessageManager::mayReadContactFeed, SAMessageProperties.CONTACT_FEED::getValue);
+        contactFeed.setBridgeUidPrefix(SAMessageProperties.UID_PREFIX.getValue());
         injector.setContactFeed(contactFeed);
 
         // Before the MUC listener, which asks the injector on every room event whether a JID is ours.
@@ -446,6 +447,8 @@ public class SAMessageManager implements CotListener {
             known.disable(this::isOnAir);
         } else if (!wasOn && on) {
             known.load(contactStore);
+            // Loading tells no listener, and clients following the feed do not know these operators.
+            if (contactFeed != null) contactFeed.resendAll();
         }
         held.configure(SAMessageProperties.HOLD_MESSAGES_HOURS.getValue());
     }
@@ -530,7 +533,10 @@ public class SAMessageManager implements CotListener {
         // A no-op unless the subdomain changed, in which case the old domain's occupants leave first.
         injector.start(SAMessageProperties.MESH_SUBDOMAIN.getValue(), directMessages,
             SAMessageProperties.MESH_NICKNAME_SUFFIX.getValue());
-        if (contactFeed != null) contactFeed.settingsChanged();
+        if (contactFeed != null) {
+            contactFeed.setBridgeUidPrefix(SAMessageProperties.UID_PREFIX.getValue());
+            contactFeed.settingsChanged();
+        }
         startRosterSharing();
         contacts.setGraceSeconds(SAMessageProperties.CONTACT_STALE_GRACE_SECONDS.getValue());
         configureKnownContacts();
@@ -652,6 +658,7 @@ public class SAMessageManager implements CotListener {
      */
     public boolean forgetRelayedIdentity(String uid) {
         boolean known = relayed.forget(uid) != null;
+        egress.forgetRelayed(uid);
         boolean copying = contactBeacon != null && contactBeacon.stopCopying(uid);
         return known || copying;
     }

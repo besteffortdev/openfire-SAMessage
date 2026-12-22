@@ -123,6 +123,17 @@ public class GeoChatEgress {
         }
     }
 
+    /**
+     * Drops the link between a relayed operator and the user who sends as them, when the operator is
+     * deleted from the admin console. Nicknames are read afresh when the operator is next heard.
+     */
+    public void forgetRelayed(String uid) {
+        if (uid == null) return;
+        relayedUsers.remove(uid);
+        sendingAs.values().removeIf(uid::equals);
+        onlineNicknamesAt = Long.MIN_VALUE;
+    }
+
     /** Whether users may send as relayed operators at the moment. */
     boolean relayedEnabled() {
         return relayed != null;
@@ -216,20 +227,26 @@ public class GeoChatEgress {
     }
 
     /**
-     * Puts a one-to-one message under its writer's current mesh identity, if that changed since it was
-     * first sent: typically a TAK Server has since relayed the writer's operator. The message id is
-     * kept, so the recipient's receipts still match it.
+     * Moves a one-to-one message from its writer's synthetic identity to their relayed operator, if a
+     * TAK Server has relayed one since it was first sent. The message id is kept, so the recipient's
+     * receipts still match it. Never the other way, nor to a second operator: the recipient may have
+     * the message from the first one already, and would see it again from somebody else.
+     *
+     * @return true if the message changed sender
      */
-    public void refreshSender(GeoChatMessage message, JID writer) {
-        if (message == null || writer == null) return;
-        Sender now = senderFor(writer, callsignFor(writer));
-        if (now.uid().equals(message.senderUid)) return;
+    public boolean refreshSender(GeoChatMessage message, JID writer) {
+        if (message == null || writer == null) return false;
+        String callsign = callsignFor(writer);
+        if (!uidFor(writer, callsign).equals(message.senderUid)) return false;
+        Sender now = senderFor(writer, callsign);
+        if (!now.relayed()) return false;
         Log.info("message {} to {} goes again as {}, the identity {} has on the mesh now",
             LogSafe.text(message.messageId), LogSafe.text(message.chatroom), LogSafe.text(now.callsign()),
             writer.asBareJID());
         message.senderUid = now.uid();
         message.senderCallsign = now.callsign();
         message.source = remarksSourcePrefix + "." + now.uid();
+        return true;
     }
 
     /**

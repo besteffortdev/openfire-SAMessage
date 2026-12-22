@@ -187,6 +187,39 @@ class CotCodecTest {
     }
 
     @Nested
+    @DisplayName("Characters XML 1.0 cannot carry")
+    class IllegalCharacters {
+
+        @Test
+        @DisplayName("are replaced in protobuf strings, so what we pass on still parses")
+        void replacedInProtobuf() throws Exception {
+            CotEvent original = CotXml.parse(BROADCAST_CHAT);
+            original.uid = "a\u0001b";
+            CotEvent decoded = TakFrame.decode(TakFrame.encodeMesh(TakMessage.of(original))).event();
+            assertEquals("a\uFFFDb", decoded.uid);
+            assertEquals("a\uFFFDb", CotXml.parse(CotXml.toXml(decoded)).uid);
+        }
+
+        @Test
+        @DisplayName("are replaced in a document that declares XML 1.1 to smuggle them in")
+        void replacedInXml11() throws Exception {
+            CotEvent e = CotXml.parse("<?xml version='1.1'?><event version='2.0' uid='a&#1;b' type='b-t-f'>"
+                + "<detail><remarks>hi&#2; there \uD83D\uDE00</remarks></detail></event>");
+            assertEquals("a\uFFFDb", e.uid);
+            assertEquals("hi\uFFFD there \uD83D\uDE00", e.detailChild("remarks").getText());
+        }
+
+        @Test
+        @DisplayName("leave ordinary text, tabs, newlines and emoji alone")
+        void ordinaryTextIsKept() {
+            String text = "A\tB\r\n\u00e9 \uD83D\uDE00";
+            assertEquals(text, XmlText.clean(text));
+            assertEquals("\uFFFD!", XmlText.clean("\uD83D!"), "half a surrogate pair is not a character");
+            assertNull(XmlText.clean(null));
+        }
+    }
+
+    @Nested
     @DisplayName("Protobuf (protocol version 1)")
     class Protobuf {
 

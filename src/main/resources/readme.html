@@ -240,8 +240,8 @@
     <li><strong>To an operator:</strong> the message is sent again, unchanged, until the operator's
         read receipt arrives &mdash; first after 20 seconds, then at a doubling interval up to five
         minutes, giving up after 30 minutes. The sender's client shows the operator's delivered and
-        read receipts as ticks. Until the first receipt, each retransmit goes under the sender's
-        current identity, so a message written just before a TAK Server relayed the sender's
+        read receipts as ticks. Until the first receipt, each retransmit follows the
+        sender to their relayed operator, so a message written just before a TAK Server relayed the sender's
         operator still arrives from that operator.</li>
     <li><strong>From an operator:</strong> the operator is told the message was delivered only when
         the user's client confirms receiving it, and read only when the client reports it displayed.

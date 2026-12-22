@@ -78,6 +78,7 @@ class MeshRetryQueueTest {
             queue.setSenderRefresher((m, user) -> {
                 asked.add(user);
                 m.senderUid = "ANDROID-relayed";
+                return false;
             });
             queue.trackDirect(message("A1"), origin(true, true), "S-1-5-21-500");
             advance(20);
@@ -92,10 +93,26 @@ class MeshRetryQueueTest {
         }
 
         @Test
+        @DisplayName("a retransmit waits one tick when its new sender was only now beaconed")
+        void waitsForTheNewSendersBeacon() {
+            boolean[] beaconed = {true};
+            queue.setSenderRefresher((m, user) -> {
+                boolean wait = beaconed[0];
+                beaconed[0] = false;
+                return wait;
+            });
+            queue.trackDirect(message("A1"), origin(true, true), "S-1-5-21-500");
+            advance(20);
+            assertEquals(0, transmitted.size());
+            advance(5);
+            assertEquals(1, transmitted.size());
+        }
+
+        @Test
         @DisplayName("a room message, or one without a recipient, is never refreshed")
         void roomMessagesAreNotRefreshed() {
             List<JID> asked = new ArrayList<>();
-            queue.setSenderRefresher((m, user) -> asked.add(user));
+            queue.setSenderRefresher((m, user) -> !asked.add(user));
             queue.configure(true, true, true, 20, 1800);
             queue.trackRoom(message("R1"));
             queue.trackDirect(message("A1"), origin(true, true));

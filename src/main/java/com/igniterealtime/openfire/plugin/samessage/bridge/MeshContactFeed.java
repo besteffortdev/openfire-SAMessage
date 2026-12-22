@@ -1,5 +1,6 @@
 package com.igniterealtime.openfire.plugin.samessage.bridge;
 
+import com.igniterealtime.openfire.plugin.samessage.cot.XmlText;
 import com.igniterealtime.openfire.plugin.samessage.mesh.KnownContact;
 import com.igniterealtime.openfire.plugin.samessage.mesh.KnownContacts;
 import com.igniterealtime.openfire.plugin.samessage.mesh.MeshContact;
@@ -122,7 +123,13 @@ public class MeshContactFeed implements MeshContactRegistry.Listener, KnownConta
     /** Set while a push is scheduled, so a burst of changes schedules one. */
     private boolean pushPending;
 
+    /** Set when subscribers must get the complete list but the feed was off; sent once it is on again. */
+    private boolean completeOwed;
+
     private volatile Delayer delayer;
+
+    /** What the UIDs of XMPP users announced on the mesh start with, so clients can leave them out. */
+    private volatile String bridgeUidPrefix = "OPENFIRE.";
 
     /** The address domain and suffix clients were last told about; null before the first {@link #settingsChanged}. */
     private String shownDomain;
@@ -158,6 +165,11 @@ public class MeshContactFeed implements MeshContactRegistry.Listener, KnownConta
     /** Gathers changes for {@link #BATCH_MILLIS} before pushing them; null pushes each change at once. */
     public void setDelayer(Delayer delayer) {
         this.delayer = delayer;
+    }
+
+    /** The configured UID prefix; the bridge's own UIDs are that, a dot, and a hash. */
+    public void setBridgeUidPrefix(String uidPrefix) {
+        this.bridgeUidPrefix = uidPrefix + ".";
     }
 
     /** Whether disco#info should list {@link #NS} for this asker: on, and the asker may use it. */
@@ -208,6 +220,10 @@ public class MeshContactFeed implements MeshContactRegistry.Listener, KnownConta
             if (subscriber.getResource() == null) {
                 return error(reply, child, PacketError.Condition.bad_request, PacketError.Type.modify,
                     "subscribe from the client resource that is to receive the pushes");
+            }
+            if (!subscribers.containsKey(subscriber) && subscribers.size() >= MAX_SUBSCRIBERS) {
+                // Ended sessions are otherwise only noticed by a push, which a quiet mesh never causes.
+                subscribers.keySet().removeIf(s -> !online.test(s));
             }
             if (!subscribers.containsKey(subscriber) && subscribers.size() >= MAX_SUBSCRIBERS) {
                 return error(reply, child, PacketError.Condition.resource_constraint, PacketError.Type.wait,
@@ -341,17 +357,19 @@ public class MeshContactFeed implements MeshContactRegistry.Listener, KnownConta
             root.addAttribute("domain", c.domain());
             root.addAttribute("suffix", c.nicknameSuffix());
         }
+        root.addAttribute("bridge-uid-prefix", XmlText.clean(bridgeUidPrefix));
         return root;
     }
 
     /**
      * One {@code <contact/>}: the CoT UID, callsign, the name Openfire shows, and the address to send
      * to. {@code jid} is bare; {@code resource} identifies the operator and does not change with
-     * their callsign.
+     * their callsign. Mesh text is cleaned here too, since operators stored by an earlier version may
+     * hold characters that would break the client's stream.
      */
     static Element describe(MeshComponent c, Entry entry, String status, String previousJid) {
         Element e = DocumentHelper.createElement(QName.get("contact", NS));
-        e.addAttribute("uid", entry.uid());
+        e.addAttribute("uid", XmlText.clean(entry.uid()));
         JID jid = c.jidFor(entry.uid(), entry.callsign());
         e.addAttribute("jid", jid.toBareJID());
         e.addAttribute("resource", jid.getResource());
@@ -360,12 +378,13 @@ public class MeshContactFeed implements MeshContactRegistry.Listener, KnownConta
         if (STATUS_REMOVED.equals(status)) return e;
 
         if (entry.callsign() != null) {
-            e.addAttribute("callsign", entry.callsign());
+            String callsign = XmlText.clean(entry.callsign());
+            e.addAttribute("callsign", callsign);
             String suffix = c.nicknameSuffix();
-            e.addAttribute("name", suffix == null || suffix.isBlank() ? entry.callsign() : entry.callsign() + suffix);
+            e.addAttribute("name", suffix == null || suffix.isBlank() ? callsign : callsign + suffix);
         }
-        if (entry.team() != null) e.addAttribute("team", entry.team());
-        if (entry.role() != null) e.addAttribute("role", entry.role());
+        if (entry.team() != null) e.addAttribute("team", XmlText.clean(entry.team()));
+        if (entry.role() != null) e.addAttribute("role", XmlText.clean(entry.role()));
         if (entry.lastSeen() > 0) {
             e.addAttribute("last-seen", Instant.ofEpochMilli(entry.lastSeen()).truncatedTo(ChronoUnit.SECONDS).toString());
         }
@@ -376,7 +395,7 @@ public class MeshContactFeed implements MeshContactRegistry.Listener, KnownConta
 
     @Override
     public void onContactAppeared(MeshContact contact) {
-        record(live(contact, true), STATUS_ON_AIR, null);
+        record(live(contact, true), null);
     }
 
     @Override
@@ -384,14 +403,13 @@ public class MeshContactFeed implements MeshContactRegistry.Listener, KnownConta
         MeshComponent c = component.get();
         String previousJid = c == null || previousCallsign == null ? null
             : c.jidFor(contact.uid, previousCallsign).toBareJID();
-        record(live(contact, true), STATUS_ON_AIR, previousJid);
+        record(live(contact, true), previousJid);
     }
 
-    /** Off the air: still reachable, messages wait for them, while they are kept; otherwise gone. */
+    /** Off the air: still reachable, messages wait for them, if they are remembered; otherwise gone. */
     @Override
     public void onContactExpired(MeshContact contact) {
-        boolean kept = known != null && known.isEnabled();
-        record(live(contact, false), kept ? STATUS_OFF_AIR : STATUS_REMOVED, null);
+        record(live(contact, false), null);
     }
 
     @Override
@@ -399,17 +417,26 @@ public class MeshContactFeed implements MeshContactRegistry.Listener, KnownConta
         // Forgotten while on the air changes nothing a client sees.
         if (contacts.get(contact.uid) != null) return;
         record(new Entry(contact.uid, contact.displayName(), contact.team(), contact.role(), false, contact.lastSeen()),
-            STATUS_REMOVED, null);
+            null);
     }
 
-    /** Gives a change the next version, keeps it as the operator's latest, and schedules a push. */
-    private void record(Entry entry, String status, String previousJid) {
+    /**
+     * Gives a change the next version, keeps it as the operator's latest, and schedules a push. The
+     * status is read here, under the lock, not taken from the event: beacons and expiry run on
+     * different threads, so a late expiry could otherwise overwrite an operator's return.
+     *
+     * @param entry the operator as the event showed them, used if they are no longer on the air
+     */
+    private void record(Entry entry, String previousJid) {
         MeshComponent c = component.get();
         if (c == null) return;
-        Element contact = describe(c, entry, status, previousJid);
 
         boolean schedule;
         synchronized (lock) {
+            MeshContact live = contacts.get(entry.uid());
+            String status = live != null ? STATUS_ON_AIR
+                : known != null && known.contains(entry.uid()) ? STATUS_OFF_AIR : STATUS_REMOVED;
+            Element contact = describe(c, live != null ? live(live, true) : entry, status, previousJid);
             version++;
             journal.remove(entry.uid());
             journal.put(entry.uid(), new Change(version, contact));
@@ -440,42 +467,62 @@ public class MeshContactFeed implements MeshContactRegistry.Listener, KnownConta
 
     /**
      * Pushes every change since the last push, as one IQ or a chain of them that each start where the
-     * previous one ended. If the journal no longer reaches back that far, the first push starts at its
-     * floor, which a client behind it sees as a gap and answers by subscribing again.
+     * previous one ended, or the complete list if that is owed. If the journal no longer reaches back
+     * that far, the first push starts at its floor, which a client behind it sees as a gap and answers
+     * by subscribing again. While the feed is off nothing is sent, and it all stays owed.
      */
     void pushChanges() {
         synchronized (sending) {
             List<Element> batches = new ArrayList<>();
+            boolean all;
+            long upToDate;
             synchronized (lock) {
                 pushPending = false;
+                if (!subscribers.isEmpty() && !enabled.getAsBoolean()) return;
                 long since = Math.max(lastPushed, floor);
-                List<Change> changes = new ArrayList<>();
-                for (Change change : journal.values()) {
-                    if (change.ver() > since) changes.add(change);
-                }
+                all = completeOwed;
+                upToDate = version;
                 lastPushed = version;
-                if (changes.isEmpty() || subscribers.isEmpty() || !enabled.getAsBoolean()) return;
-
-                for (int i = 0; i < changes.size(); i += MAX_PER_PUSH) {
-                    List<Change> slice = changes.subList(i, Math.min(changes.size(), i + MAX_PER_PUSH));
-                    long upTo = slice.get(slice.size() - 1).ver();
-                    Element batch = root("true");
-                    batch.addAttribute("ver", Long.toString(upTo));
-                    batch.addAttribute("since", Long.toString(since));
-                    slice.forEach(change -> batch.add(change.contact().createCopy()));
-                    batches.add(batch);
-                    since = upTo;
-                }
+                completeOwed = false;
+                if (subscribers.isEmpty()) return;
+                if (!all) batches = changesSince(since);
+            }
+            if (all) {
+                Element complete = complete(upToDate);
+                complete.addAttribute("push", "true");
+                batches.add(complete);
             }
             batches.forEach(this::sendToSubscribers);
         }
     }
 
+    /** The journal's changes after a version, sliced into chained pushes. Called with {@link #lock} held. */
+    private List<Element> changesSince(long version) {
+        List<Change> changes = new ArrayList<>();
+        for (Change change : journal.values()) {
+            if (change.ver() > version) changes.add(change);
+        }
+        List<Element> batches = new ArrayList<>();
+        long since = version;
+        for (int i = 0; i < changes.size(); i += MAX_PER_PUSH) {
+            List<Change> slice = changes.subList(i, Math.min(changes.size(), i + MAX_PER_PUSH));
+            long upTo = slice.get(slice.size() - 1).ver();
+            Element batch = root("true");
+            batch.addAttribute("ver", Long.toString(upTo));
+            batch.addAttribute("since", Long.toString(since));
+            slice.forEach(change -> batch.add(change.contact().createCopy()));
+            batches.add(batch);
+            since = upTo;
+        }
+        return batches;
+    }
+
     /**
      * Follows a settings change. A new suffix renames everyone, so subscribers get the complete list
      * again; a new subdomain moves everyone to addresses on another component, which clients find
-     * again by discovery, so the subscriptions, all to the old one, are dropped. The first call only
-     * records what clients are being told.
+     * again by discovery, so the subscriptions, all to the old one, are dropped. If the feed was
+     * switched back on, subscribers get what changed meanwhile. The first call only records what
+     * clients are being told.
      */
     public void settingsChanged() {
         MeshComponent c = component.get();
@@ -484,33 +531,36 @@ public class MeshContactFeed implements MeshContactRegistry.Listener, KnownConta
         String suffix = c.nicknameSuffix();
 
         boolean domainChanged;
-        boolean suffixChanged;
-        long ver;
         synchronized (lock) {
             boolean first = shownDomain == null;
             domainChanged = !first && !shownDomain.equals(domain);
-            suffixChanged = !first && !Objects.equals(shownSuffix, suffix);
+            boolean suffixChanged = !first && !Objects.equals(shownSuffix, suffix);
             shownDomain = domain;
             shownSuffix = suffix;
-            if (!domainChanged && !suffixChanged) return;
-            // Every address or name a client holds may be wrong: no "since" can be answered any more.
-            version++;
-            floor = version;
-            lastPushed = version;
-            journal.clear();
-            ver = version;
+            // Every address or name a client holds may be wrong.
+            if (domainChanged || suffixChanged) startOver();
         }
         if (domainChanged) {
             Log.info("the mesh subdomain changed; {} contact-list subscriber(s) must find it again", subscribers.size());
             subscribers.clear();
-            return;
         }
-        if (subscribers.isEmpty() || !enabled.getAsBoolean()) return;
-        synchronized (sending) {
-            Element all = complete(ver);
-            all.addAttribute("push", "true");
-            sendToSubscribers(all);
+        pushChanges();
+    }
+
+    /** Sends subscribers the complete list, after the operators changed in a way no event reported. */
+    public void resendAll() {
+        synchronized (lock) {
+            startOver();
         }
+        pushChanges();
+    }
+
+    /** A new version no "since" reaches across, so everyone gets the complete list. Called with {@link #lock} held. */
+    private void startOver() {
+        version++;
+        floor = version;
+        journal.clear();
+        completeOwed = true;
     }
 
     private void sendToSubscribers(Element contactsElement) {

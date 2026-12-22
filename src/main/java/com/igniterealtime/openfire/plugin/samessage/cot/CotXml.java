@@ -7,6 +7,7 @@ import org.dom4j.Element;
 import org.dom4j.io.SAXReader;
 import org.xml.sax.Attributes;
 import org.xml.sax.SAXException;
+import org.xml.sax.helpers.AttributesImpl;
 import org.xml.sax.helpers.XMLFilterImpl;
 
 import java.io.ByteArrayInputStream;
@@ -17,6 +18,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.Arrays;
 
 /**
  * Codec for TAK protocol version 0: Cursor-on-Target as plain XML, one {@code <event>} per datagram.
@@ -171,7 +173,8 @@ public final class CotXml {
 
     /**
      * Fails a parse once an element opens deeper than {@link #MAX_ELEMENT_DEPTH}. A filter rather
-     * than a parser property, because it works whichever SAX implementation Openfire supplies.
+     * than a parser property, because it works whichever SAX implementation Openfire supplies. It also
+     * replaces the control characters a document declaring XML 1.1 may contain ({@link XmlText}).
      */
     private static final class DepthLimit extends XMLFilterImpl {
         private int depth;
@@ -182,7 +185,35 @@ public final class CotXml {
             if (++depth > MAX_ELEMENT_DEPTH) {
                 throw new SAXException("CoT XML nested deeper than " + MAX_ELEMENT_DEPTH + " elements");
             }
-            super.startElement(uri, localName, qName, atts);
+            super.startElement(uri, localName, qName, clean(atts));
+        }
+
+        @Override
+        public void characters(char[] ch, int start, int length) throws SAXException {
+            char[] text = ch;
+            int from = start;
+            for (int i = 0; i < length; i++) {
+                if (XmlText.allowedInRun(text[from + i])) continue;
+                if (text == ch) {
+                    // The parser's buffer is not ours to change.
+                    text = Arrays.copyOfRange(ch, start, start + length);
+                    from = 0;
+                }
+                text[from + i] = '\uFFFD';
+            }
+            super.characters(text, from, length);
+        }
+
+        private static Attributes clean(Attributes atts) {
+            AttributesImpl cleaned = null;
+            for (int i = 0; i < atts.getLength(); i++) {
+                String value = atts.getValue(i);
+                String safe = XmlText.clean(value);
+                if (safe.equals(value)) continue;
+                if (cleaned == null) cleaned = new AttributesImpl(atts);
+                cleaned.setValue(i, safe);
+            }
+            return cleaned == null ? atts : cleaned;
         }
 
         @Override

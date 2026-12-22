@@ -90,11 +90,12 @@ final class ProtoWire {
             return (int) len;
         }
 
+        /** A string field, with characters XML cannot carry replaced: it ends up in stanzas and CoT XML. */
         String readString() throws CotParseException {
             int len = readLength();
             String s = new String(buf, pos, len, StandardCharsets.UTF_8);
             pos += len;
-            return s;
+            return XmlText.clean(s);
         }
 
         /** Returns a reader scoped to the next embedded message and advances past it. */

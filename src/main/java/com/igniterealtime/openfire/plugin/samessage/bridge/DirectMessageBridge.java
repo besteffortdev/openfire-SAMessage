@@ -324,6 +324,18 @@ public class DirectMessageBridge implements MeshDirectory {
         }
     }
 
+    /**
+     * Brings a message about to be retransmitted under its writer's relayed operator, once there is
+     * one. The operator's beacon is claimed as for a first message, or their receipts and replies
+     * would go to the TAK Server instead of the bridge.
+     *
+     * @return true if that beacon only just went out, so the message should wait for it to settle
+     */
+    public boolean refreshSender(GeoChatMessage message, JID writer) {
+        if (!egress.refreshSender(message, writer)) return false;
+        return beacon != null && beacon.markActive(writer) && firstMessageDelayMillis > 0;
+    }
+
     /** Transmits now and tracks the message for retransmission; false if it could not be sent. */
     private boolean transmitAndTrack(JID sender, MeshContact recipient, String body, Message stanza) {
         GeoChatMessage sent = transmit(sender, recipient, body);
